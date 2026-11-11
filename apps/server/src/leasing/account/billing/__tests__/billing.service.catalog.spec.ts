@@ -379,7 +379,7 @@ describe("BillingService.createCatalogOrder — 绑定线座位预检(spec §10)
 
   const bindSelection = {
     line: "bind",
-    items: [{ product: "anthropic", level: "max-20x" }],
+    items: [{ product: "codex", level: "plus" }],
     shareUsers: 2, // → weight 4
     deviceLimit: 1,
   };
@@ -389,9 +389,9 @@ describe("BillingService.createCatalogOrder — 绑定线座位预检(spec §10)
 
     expect(rosetta.hasAvailableSeatFromShares).toHaveBeenCalledOnce();
     const [product, weight, level, occupied, salesCapacity] = rosetta.hasAvailableSeatFromShares.mock.calls[0];
-    expect(product).toBe("anthropic");
+    expect(product).toBe("codex");
     expect(weight).toBe(4); // capacity 8 / 2 人,与 config.weight 一致
-    expect(level).toBe("max-20x");
+    expect(level).toBe("plus");
     expect(occupied).toBeInstanceOf(Map);
     expect(salesCapacity).toBe(12); // ceil(基础 8 人 × 1.5 倍超卖)
     expect(prisma.planOrder.create).toHaveBeenCalledOnce();
@@ -416,7 +416,7 @@ describe("BillingService.createCatalogOrder — 绑定线座位预检(spec §10)
       shareUsers: 1,
       deviceLimit: 1,
     };
-    // anthropic 有座位,codex 没有。
+    // anthropic 由 Gateway 承载、不查旧池；codex 没有座位。
     rosetta.hasAvailableSeatFromShares.mockImplementation((p: string) => p !== "codex");
 
     await expect(service.createCatalogOrder("cust-1", multi as any, "ALIPAY")).rejects.toThrow(
@@ -435,10 +435,25 @@ describe("BillingService.createCatalogOrder — 绑定线座位预检(spec §10)
     expect(prisma.planOrder.create).toHaveBeenCalledOnce();
   });
 
+  it("Anthropic 绑定线由第三方 Gateway 承载:旧 Rosetta 池无座位也不阻断建单", async () => {
+    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
+
+    await service.createCatalogOrder("cust-1", {
+      line: "bind",
+      items: [{ product: "anthropic", level: "pro" }],
+      shareUsers: 8,
+      deviceLimit: 1,
+    } as any, "ALIPAY");
+
+    expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
+    expect(prisma.subscription.findMany).not.toHaveBeenCalled();
+    expect(prisma.planOrder.create).toHaveBeenCalledOnce();
+  });
+
   it("占用份额从 DB ACTIVE 订阅 config 算(按 product 汇总 weight),传给预检", async () => {
-    // 一条已绑 anthropic #7、weight 4 的 ACTIVE 订阅 → 该号已占 4 份。
+    // 一条已绑 codex #7、weight 4 的 ACTIVE 订阅 → 该号已占 4 份。
     prisma.subscription.findMany.mockResolvedValue([
-      { id: "sub-existing", config: JSON.stringify({ line: "bind", bindings: { anthropic: 7 }, weight: 4 }) },
+      { id: "sub-existing", config: JSON.stringify({ line: "bind", bindings: { codex: 7 }, weight: 4 }) },
     ]);
 
     await service.createCatalogOrder("cust-1", bindSelection as any, "WXPAY");
@@ -456,9 +471,9 @@ describe("BillingService.createCatalogOrder — 绑定线座位预检(spec §10)
       {
         id: "sub-legacy",
         config: "{bad-json",
-        productEntitlements: JSON.stringify(["anthropic"]),
-        bindings: JSON.stringify({ anthropic: 7 }),
-        levels: JSON.stringify({ anthropic: "max-20x" }),
+        productEntitlements: JSON.stringify(["codex"]),
+        bindings: JSON.stringify({ codex: 7 }),
+        levels: JSON.stringify({ codex: "plus" }),
         weight: 4,
         deviceLimit: 1,
         weeklyTokenLimit: null,
@@ -522,7 +537,8 @@ describe("BillingService.createGrantOrder(目录版手动授予)", () => {
     expect(order.id).toBe("grant-order-1");
   });
 
-  it("enriches bind grant orders with sales-seat capacity + pinned policy (no static entitlements)", async () => {
+  it("Anthropic 绑定授予跳过旧池预检,并保留销售容量快照", async () => {
+    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
     const selection = {
       line: "bind",
       items: [{ product: "anthropic", level: "max-20x" }],
@@ -540,11 +556,12 @@ describe("BillingService.createGrantOrder(目录版手动授予)", () => {
     });
     expect(cfg.bucketLimits).toBeUndefined();
     expect(cfg.weeklyBucketLimits).toBeUndefined();
+    expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
   });
 
-  it("绑定授予 → 走座位预检(与付费同口径);无座位 → BadRequest,不建订单", async () => {
+  it("Codex 绑定授予 → 走座位预检(与付费同口径);无座位 → BadRequest,不建订单", async () => {
     rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
-    const selection = { line: "bind", items: [{ product: "anthropic", level: "max-20x" }], shareUsers: 2, deviceLimit: 1 };
+    const selection = { line: "bind", items: [{ product: "codex", level: "plus" }], shareUsers: 2, deviceLimit: 1 };
 
     await expect(service.createGrantOrder("cust-1", selection as any)).rejects.toThrow(BadRequestException);
     expect(prisma.planOrder.create).not.toHaveBeenCalled();
@@ -652,7 +669,7 @@ describe("BillingService.createCatalogOrder — 作废旧单(不复用)", () => 
 
   it("作废发生在校验之后:绑定线无座位 → 不作废、不新建(BadRequest)", async () => {
     rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
-    const bind = { line: "bind", items: [{ product: "anthropic", level: "max-20x" }], shareUsers: 2, deviceLimit: 1 };
+    const bind = { line: "bind", items: [{ product: "codex", level: "plus" }], shareUsers: 2, deviceLimit: 1 };
 
     await expect(service.createCatalogOrder("cust-1", bind as any, "WXPAY")).rejects.toThrow(BadRequestException);
 
@@ -706,7 +723,7 @@ describe("BillingService.createActivationCodeOrder(激活码兑换)", () => {
     expect(order.id).toBe("code-order-1");
   });
 
-  it("绑定激活 → 价格按席摊算,走座位预检(与付费同口径)", async () => {
+  it("Anthropic 绑定激活 → 价格按席摊算,跳过已退役的旧池座位预检", async () => {
     const selection = { line: "bind", items: [{ product: "anthropic", level: "max-20x" }], shareSeats: 4, deviceLimit: 1 };
 
     await service.createActivationCodeOrder("cust-1", selection as any);
@@ -715,14 +732,14 @@ describe("BillingService.createActivationCodeOrder(激活码兑换)", () => {
     // 29900 × 4/8 = 14950 + share[4] −7000 = 7950 分。
     expect(data.amountCents).toBe(7950);
     expect(data.payChannel).toBe("ACTIVATION_CODE");
-    expect(rosetta.hasAvailableSeatFromShares).toHaveBeenCalledOnce();
+    expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
     const cfg = JSON.parse(data.config);
     expect(cfg).toMatchObject({ line: "bind", products: ["anthropic"], levels: { anthropic: "max-20x" }, assignmentPolicy: "pinned" });
   });
 
-  it("绑定激活无可用座位 → BadRequest,不建订单(激活码保持 UNUSED 的前提)", async () => {
+  it("Codex 绑定激活无可用座位 → BadRequest,不建订单(激活码保持 UNUSED 的前提)", async () => {
     rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
-    const selection = { line: "bind", items: [{ product: "anthropic", level: "max-20x" }], shareUsers: 2, deviceLimit: 1 };
+    const selection = { line: "bind", items: [{ product: "codex", level: "plus" }], shareUsers: 2, deviceLimit: 1 };
 
     await expect(service.createActivationCodeOrder("cust-1", selection as any)).rejects.toThrow(BadRequestException);
     expect(prisma.planOrder.create).not.toHaveBeenCalled();
