@@ -5,13 +5,13 @@ import { APP_GUARD, NestFactory } from "@nestjs/core";
 import { JwtService } from "@nestjs/jwt";
 import { PassportModule, PassportStrategy } from "@nestjs/passport";
 import { ExtractJwt, Strategy } from "passport-jwt";
-import { GoogleTokenController, StartGoogleTokenDto } from "../google-token.controller";
+import { ExportGoogleTokenDto, GoogleTokenController, StartGoogleTokenDto } from "../google-token.controller";
 import { GoogleTokenService } from "../google-token.service";
 import { JwtAuthGuard } from "../../../shared/auth/jwt-auth.guard";
 import { RolesGuard } from "../../../shared/auth/roles.guard";
 
 const secret = "http-test-key-".repeat(4);
-const tokens = { config: vi.fn(() => ({ profiles: [] })), start: vi.fn(() => ({ taskId: "synthetic-task", status: "PENDING" })), status: vi.fn(), refresh: vi.fn() };
+const tokens = { config: vi.fn(() => ({ profiles: [] })), start: vi.fn(() => ({ taskId: "synthetic-task", status: "PENDING" })), status: vi.fn(), refresh: vi.fn(), export: vi.fn(() => []) };
 class TestJwtStrategy extends PassportStrategy(Strategy) {
   constructor() { super({ jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(), secretOrKey: secret }); }
   validate(payload: unknown) { return payload; }
@@ -19,6 +19,7 @@ class TestJwtStrategy extends PassportStrategy(Strategy) {
 // Vitest/esbuild omits TypeScript's design metadata; production tsc emits it.
 Reflect.defineMetadata("design:paramtypes", [GoogleTokenService], GoogleTokenController);
 Reflect.defineMetadata("design:paramtypes", [StartGoogleTokenDto], GoogleTokenController.prototype, "start");
+Reflect.defineMetadata("design:paramtypes", [ExportGoogleTokenDto], GoogleTokenController.prototype, "export");
 @Module({
   imports: [PassportModule], controllers: [GoogleTokenController], providers: [
     TestJwtStrategy, { provide: GoogleTokenService, useValue: tokens },
@@ -42,7 +43,7 @@ afterAll(async () => { await app?.close(); });
 
 describe("Google token HTTP access contract", () => {
   it("rejects anonymous requests for every token route", async () => {
-    for (const [path, method] of [["config", "GET"], ["start", "POST"], ["synthetic-task", "GET"], ["synthetic-task/refresh", "POST"]]) {
+    for (const [path, method] of [["config", "GET"], ["start", "POST"], ["export", "POST"], ["synthetic-task", "GET"], ["synthetic-task/refresh", "POST"]]) {
       expect((await fetch(`${base}/${path}`, { method })).status).toBe(401);
     }
   });
@@ -65,5 +66,16 @@ describe("Google token HTTP access contract", () => {
     expect(tokens.start).toHaveBeenLastCalledWith(expect.objectContaining({ email: "owner@gmail.com", password: "", oauthProfile: "custom" }));
     expect(tokens.start.mock.calls.at(-1)?.[0]).not.toHaveProperty("googleTokenOAuth");
     expect(tokens.start.mock.calls.at(-1)?.[0]).not.toHaveProperty("clientSecret");
+  });
+  it("validates export bounds, permissions and no-store response", async () => {
+    const headers = { ...auth("ADMIN", ["agent_service"]), "content-type": "application/json" };
+    for (const body of [{ taskIds: [] }, { taskIds: ["a", "a"] }, { taskIds: [1] }, { taskIds: Array.from({ length: 101 }, (_, i) => String(i)) }]) {
+      expect((await fetch(`${base}/export`, { method: "POST", headers, body: JSON.stringify(body) })).status).toBe(400);
+    }
+    expect((await fetch(`${base}/export`, { method: "POST", headers: { ...headers, ...auth("SUPPORT", ["agent_service"]) }, body: JSON.stringify({ taskIds: ["task"] }) })).status).toBe(403);
+    const response = await fetch(`${base}/export`, { method: "POST", headers, body: JSON.stringify({ taskIds: ["task"] }) });
+    expect(response.status).toBe(201);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(tokens.export).toHaveBeenCalledWith(["task"]);
   });
 });

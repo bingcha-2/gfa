@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ClipboardIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, RefreshCwIcon } from "lucide-react";
+import { ClipboardIcon, DownloadIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 import type { GoogleTokenProfile, GoogleTokenResult } from "@gfa/shared";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -16,7 +16,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { apiRequest, getErrorMessage } from "@/lib/console/client-api";
 
-type Profile = { profile: GoogleTokenProfile; label: string; available: boolean; error?: string; scope?: string };
+type Profile = { profile: GoogleTokenProfile; label: string; available: boolean; readyForExchange?: boolean; error?: string; scope?: string };
 type Task = {
   taskId: string; status: string; email: string; profileId?: string; error?: string;
   result?: GoogleTokenResult;
@@ -32,7 +32,7 @@ const STATUS: Record<string, string> = {
 export default function GoogleTokensPage() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [configError, setConfigError] = useState("");
-  const [oauthProfile, setOauthProfile] = useState<GoogleTokenProfile>("antigravity");
+  const [oauthProfile, setOauthProfile] = useState<GoogleTokenProfile>("chrome-dice");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [recoveryEmail, setRecoveryEmail] = useState("");
@@ -42,16 +42,22 @@ export default function GoogleTokensPage() {
   const [task, setTask] = useState<Task | null>(null);
   const [starting, setStarting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [pollError, setPollError] = useState("");
   const [revealed, setRevealed] = useState(false);
   const [now, setNow] = useState(Date.now);
   const active = starting || Boolean(taskId && (!task || ACTIVE.has(task.status)));
   const selectedProfile = profiles.find((profile) => profile.profile === oauthProfile);
+  const diagnostic = oauthProfile === "chrome-dice" && selectedProfile?.readyForExchange === false;
 
   useEffect(() => {
     let disposed = false;
     apiRequest<{ profiles: Profile[] }>("google-tokens/config")
-      .then((data) => { if (!disposed) setProfiles(data.profiles); })
+      .then((data) => {
+        if (disposed) return;
+        setProfiles(data.profiles);
+        setOauthProfile((current) => data.profiles.some((profile) => profile.profile === current) ? current : data.profiles.find((profile) => profile.available)?.profile || current);
+      })
       .catch((error) => { if (!disposed) setConfigError(getErrorMessage(error)); });
     // Only the opaque task id is retained; passwords and tokens stay out of browser storage.
     try { setTaskId(sessionStorage.getItem(TASK_KEY) || ""); } catch { /* Storage may be disabled. */ }
@@ -127,20 +133,38 @@ export default function GoogleTokensPage() {
     catch { toast.error("复制失败，请显示 token 后手动复制"); }
   }, []);
 
+  async function exportRt() {
+    if (!taskId || exporting) return;
+    setExporting(true);
+    try {
+      const rows = await apiRequest<{ email: string; refresh_token: string; aux_email: string }[]>("google-tokens/export", { method: "POST", body: { taskIds: [taskId] } });
+      const url = URL.createObjectURL(new Blob([JSON.stringify(rows, null, 2)], { type: "application/json" }));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "google-refresh-tokens.json";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast.success("RT JSON 已导出");
+    } catch (error) { toast.error(getErrorMessage(error)); }
+    finally { setExporting(false); }
+  }
+
   const result = task?.result;
   const seconds = result ? Math.max(0, Math.floor((result.expires_at - now) / 1000)) : 0;
 
   return (
     <div className="flex flex-col gap-6">
       <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold">Google 取令牌</h1>
-        <p className="max-w-prose text-sm text-muted-foreground">自动登录、完成授权并核对邮箱，获取 access token 和有效期。</p>
+        <h1 className="text-2xl font-semibold">Google RT 获取</h1>
+        <p className="max-w-prose text-sm text-muted-foreground">验证浏览器登录、获取标准 refresh token，并导出账号 JSON。</p>
       </header>
 
       <Alert>
         <KeyRoundIcon />
-        <AlertTitle>选择与用途匹配的授权配置</AlertTitle>
-        <AlertDescription>Antigravity 配置用于项目现有 Google Cloud 权限。会员充值网站需要的 token 兼容性尚未验证，请先核对接收方要求。</AlertDescription>
+        <AlertTitle>先验证单账号 RT</AlertTitle>
+        <AlertDescription>Chrome 模式核对账号并验证 RT 能否续取 AT。能否用于你的上号工具，需要在目标工具实测；其他 OAuth 配置的 RT 不会混入账号导出。</AlertDescription>
       </Alert>
       {configError && <Alert variant="destructive"><AlertTitle>无法读取授权配置</AlertTitle><AlertDescription>{configError}</AlertDescription></Alert>}
 
@@ -152,10 +176,12 @@ export default function GoogleTokensPage() {
               <FieldGroup>
                 <Field>
                   <FieldLabel id="oauth-profile-label">授权配置</FieldLabel>
-                  {profiles.length ? <ToggleGroup aria-labelledby="oauth-profile-label" variant="outline" value={[oauthProfile]} disabled={active} onValueChange={(values) => { if (values[0]) setOauthProfile(values[0] as GoogleTokenProfile); }}>
+                  {profiles.length ? <ToggleGroup className="flex-wrap" aria-labelledby="oauth-profile-label" variant="outline" value={[oauthProfile]} disabled={active} onValueChange={(values) => { if (values[0]) setOauthProfile(values[0] as GoogleTokenProfile); }}>
                     {profiles.map((profile) => <ToggleGroupItem key={profile.profile} value={profile.profile} disabled={!profile.available}>{profile.label}</ToggleGroupItem>)}
                   </ToggleGroup> : <Skeleton className="h-9 w-56" />}
                   <FieldDescription>{selectedProfile?.scope || "读取授权配置中…"}</FieldDescription>
+                  {oauthProfile === "chrome-dice" && <FieldDescription>{diagnostic ? "当前仅检测浏览器支持情况。尚未配置浏览器客户端，不会获取或导出 RT。" : "获取并续取标准 RT；若浏览器不支持或凭证绑定设备，任务会说明原因。"}</FieldDescription>}
+                  {selectedProfile?.error && <FieldDescription>{selectedProfile.error}</FieldDescription>}
                   {profiles.find((profile) => profile.profile === "custom" && !profile.available)?.error && <FieldDescription>自定义配置尚不可用，可按部署文档设置 GOOGLE_TOKEN_CLIENT_ID。</FieldDescription>}
                 </Field>
                 <Field>
@@ -177,7 +203,7 @@ export default function GoogleTokensPage() {
                 </details>
               </FieldGroup>
             </CardContent>
-            <CardFooter><Button type="submit" disabled={active || !email.trim() || !selectedProfile?.available}>{active ? <Spinner data-icon="inline-start" /> : <KeyRoundIcon data-icon="inline-start" />}{active ? "任务处理中" : "登录并获取 token"}</Button></CardFooter>
+            <CardFooter><Button type="submit" disabled={active || !email.trim() || !selectedProfile?.available}>{active ? <Spinner data-icon="inline-start" /> : <KeyRoundIcon data-icon="inline-start" />}{active ? "任务处理中" : diagnostic ? "检测浏览器 RT 支持" : oauthProfile === "chrome-dice" ? "登录并获取 RT" : "登录并获取 token"}</Button></CardFooter>
           </Card>
         </form>
 
@@ -193,6 +219,10 @@ export default function GoogleTokensPage() {
               {task?.error && <Alert variant="destructive"><AlertTitle>{task.status === "MANUAL_REVIEW" ? "请处理浏览器中的验证" : "任务未完成"}</AlertTitle><AlertDescription>{task.error}{task.status === "MANUAL_REVIEW" && " 完成处理并关闭该浏览器后，重新发起取令牌。"}</AlertDescription></Alert>}
               {result && <>
                 <Separator />
+                {result.profile === "chrome-dice" && <>
+                  <p className="text-sm">RT 续取：{result.refresh_verified_at ? "已核验" : "待核验"} · 上号兼容性：待目标工具验证</p>
+                  <Button type="button" variant="outline" disabled={exporting || refreshing || !result.refresh_token || !result.refresh_verified_at} onClick={() => void exportRt()}>{exporting ? <Spinner data-icon="inline-start" /> : <DownloadIcon data-icon="inline-start" />}导出 RT JSON</Button>
+                </>}
                 <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-medium">{seconds > 0 ? `剩余 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : "Access token 已过期"}</p><Button type="button" size="sm" variant="outline" disabled={refreshing || !result.refresh_token} onClick={() => void refresh()}>{refreshing ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}刷新 token</Button></div>
                 <p className="text-sm text-muted-foreground">到期时间：{new Date(result.expires_at).toLocaleString()} · 邮箱已核验</p>
                 <Button type="button" size="sm" variant="ghost" onClick={() => setRevealed((value) => !value)}>{revealed ? <EyeOffIcon data-icon="inline-start" /> : <EyeIcon data-icon="inline-start" />}{revealed ? "隐藏 token" : "显示 token"}</Button>
