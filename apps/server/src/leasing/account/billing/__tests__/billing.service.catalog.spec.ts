@@ -11,6 +11,7 @@ import * as crypto from "crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BillingService } from "../billing.service";
+import { CustomerAdminService } from "../../../console/customer-admin/customer-admin.service";
 import { BadRequestException, ForbiddenException, NotFoundException } from "@nestjs/common";
 
 // V2 下单用商户私钥 RSA 签名 —— 生成一个测试私钥(裸 base64 PKCS#8)喂给 EPAY_MERCHANT_PRIVATE_KEY。
@@ -59,6 +60,7 @@ function makeMockPrisma(overrides: Record<string, any> = {}) {
     },
     // 绑定线下单前座位预检要读 DB ACTIVE 订阅的 config 算占用份额(默认无订阅)。
     subscription: { findMany: vi.fn().mockResolvedValue([]) },
+    gatewayMotherAccount: { findFirst: vi.fn().mockResolvedValue({ id: "gateway-mother" }) },
     ...overrides,
   };
   // $transaction:回调式 → 用同一 mock 当 tx;数组式 → Promise.all。
@@ -416,7 +418,7 @@ describe("BillingService.createCatalogOrder — 绑定线座位预检(spec §10)
       shareUsers: 1,
       deviceLimit: 1,
     };
-    // anthropic 由 Gateway 承载、不查旧池；codex 没有座位。
+    // anthropic 有座位,codex 没有。
     rosetta.hasAvailableSeatFromShares.mockImplementation((p: string) => p !== "codex");
 
     await expect(service.createCatalogOrder("cust-1", multi as any, "ALIPAY")).rejects.toThrow(
@@ -432,21 +434,6 @@ describe("BillingService.createCatalogOrder — 绑定线座位预检(spec §10)
       "ALIPAY",
     );
     expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
-    expect(prisma.planOrder.create).toHaveBeenCalledOnce();
-  });
-
-  it("Anthropic 绑定线由第三方 Gateway 承载:旧 Rosetta 池无座位也不阻断建单", async () => {
-    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
-
-    await service.createCatalogOrder("cust-1", {
-      line: "bind",
-      items: [{ product: "anthropic", level: "pro" }],
-      shareUsers: 8,
-      deviceLimit: 1,
-    } as any, "ALIPAY");
-
-    expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
-    expect(prisma.subscription.findMany).not.toHaveBeenCalled();
     expect(prisma.planOrder.create).toHaveBeenCalledOnce();
   });
 
@@ -519,6 +506,47 @@ describe("BillingService.createGrantOrder(目录版手动授予)", () => {
 
   afterEach(() => vi.restoreAllMocks());
 
+  it.each(["createGrantOrder", "createActivationCodeOrder"] as const)(
+    "%s uses a ready third-party mother when the legacy Claude pool is empty",
+    async (method) => {
+      rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
+      const selection = { line: "bind", items: [{ product: "anthropic", level: "pro" }], shareUsers: 2, deviceLimit: 1 };
+      await service[method]("cust-1", selection as any);
+      expect(prisma.gatewayMotherAccount.findFirst).toHaveBeenCalledWith({
+        where: { enabled: true, status: "ready", keyCipher: { not: null } },
+        select: { id: true },
+      });
+      expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
+      expect(prisma.planOrder.create).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("manual Claude grant reaches activation and gateway allocation with the real billing preflight", async () => {
+    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
+    const subscriptions = {
+      activateForOrder: vi.fn(async (order: any) => ({ id: "new-sub", config: order.config })),
+    };
+    const gatewayUsers = {
+      ensureAssigned: vi.fn().mockResolvedValue({ created: true, enabled: true, motherAvailable: true }),
+    };
+    const admin = new CustomerAdminService(prisma, service, subscriptions as any, gatewayUsers as any);
+    const selection = { line: "bind", items: [{ product: "anthropic", level: "pro" }], shareUsers: 2, deviceLimit: 1 };
+    const result = await admin.grantCatalogSubscription("cust-1", selection as any);
+    expect(result).toMatchObject({ id: "new-sub", gatewayAllocation: { status: "ready" } });
+    expect(subscriptions.activateForOrder).toHaveBeenCalledOnce();
+    expect(gatewayUsers.ensureAssigned).toHaveBeenCalledWith("cust-1");
+    expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
+  });
+
+  it("a ready gateway mother does not bypass Codex availability in a mixed grant", async () => {
+    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
+    const selection = { line: "bind", items: [
+      { product: "anthropic", level: "pro" }, { product: "codex", level: "plus" },
+    ], shareUsers: 2, deviceLimit: 1 };
+    await expect(service.createGrantOrder("cust-1", selection as any)).rejects.toThrow("codex(plus)暂无可用座位");
+    expect(prisma.planOrder.create).not.toHaveBeenCalled();
+  });
+
   it("号池授予 → ¥0、PAID、GRANT,带 config/selection/catalogVersion;号池不预检座位", async () => {
     const selection = { line: "pool", products: ["anthropic"], usageTier: "small", deviceLimit: 1 };
 
@@ -537,8 +565,7 @@ describe("BillingService.createGrantOrder(目录版手动授予)", () => {
     expect(order.id).toBe("grant-order-1");
   });
 
-  it("Anthropic 绑定授予跳过旧池预检,并保留销售容量快照", async () => {
-    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
+  it("enriches bind grant orders with sales-seat capacity + pinned policy (no static entitlements)", async () => {
     const selection = {
       line: "bind",
       items: [{ product: "anthropic", level: "max-20x" }],
@@ -556,12 +583,11 @@ describe("BillingService.createGrantOrder(目录版手动授予)", () => {
     });
     expect(cfg.bucketLimits).toBeUndefined();
     expect(cfg.weeklyBucketLimits).toBeUndefined();
-    expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
   });
 
-  it("Codex 绑定授予 → 走座位预检(与付费同口径);无座位 → BadRequest,不建订单", async () => {
-    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
-    const selection = { line: "bind", items: [{ product: "codex", level: "plus" }], shareUsers: 2, deviceLimit: 1 };
+  it("Claude 绑定授予无第三方母号时拒绝建单", async () => {
+    prisma.gatewayMotherAccount.findFirst.mockResolvedValue(null);
+    const selection = { line: "bind", items: [{ product: "anthropic", level: "max-20x" }], shareUsers: 2, deviceLimit: 1 };
 
     await expect(service.createGrantOrder("cust-1", selection as any)).rejects.toThrow(BadRequestException);
     expect(prisma.planOrder.create).not.toHaveBeenCalled();
@@ -668,8 +694,8 @@ describe("BillingService.createCatalogOrder — 作废旧单(不复用)", () => 
   });
 
   it("作废发生在校验之后:绑定线无座位 → 不作废、不新建(BadRequest)", async () => {
-    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
-    const bind = { line: "bind", items: [{ product: "codex", level: "plus" }], shareUsers: 2, deviceLimit: 1 };
+    prisma.gatewayMotherAccount.findFirst.mockResolvedValue(null);
+    const bind = { line: "bind", items: [{ product: "anthropic", level: "max-20x" }], shareUsers: 2, deviceLimit: 1 };
 
     await expect(service.createCatalogOrder("cust-1", bind as any, "WXPAY")).rejects.toThrow(BadRequestException);
 
@@ -723,7 +749,7 @@ describe("BillingService.createActivationCodeOrder(激活码兑换)", () => {
     expect(order.id).toBe("code-order-1");
   });
 
-  it("Anthropic 绑定激活 → 价格按席摊算,跳过已退役的旧池座位预检", async () => {
+  it("绑定激活 → 价格按席摊算,走座位预检(与付费同口径)", async () => {
     const selection = { line: "bind", items: [{ product: "anthropic", level: "max-20x" }], shareSeats: 4, deviceLimit: 1 };
 
     await service.createActivationCodeOrder("cust-1", selection as any);
@@ -732,14 +758,15 @@ describe("BillingService.createActivationCodeOrder(激活码兑换)", () => {
     // 29900 × 4/8 = 14950 + share[4] −7000 = 7950 分。
     expect(data.amountCents).toBe(7950);
     expect(data.payChannel).toBe("ACTIVATION_CODE");
+    expect(prisma.gatewayMotherAccount.findFirst).toHaveBeenCalledOnce();
     expect(rosetta.hasAvailableSeatFromShares).not.toHaveBeenCalled();
     const cfg = JSON.parse(data.config);
     expect(cfg).toMatchObject({ line: "bind", products: ["anthropic"], levels: { anthropic: "max-20x" }, assignmentPolicy: "pinned" });
   });
 
-  it("Codex 绑定激活无可用座位 → BadRequest,不建订单(激活码保持 UNUSED 的前提)", async () => {
-    rosetta.hasAvailableSeatFromShares.mockReturnValue(false);
-    const selection = { line: "bind", items: [{ product: "codex", level: "plus" }], shareUsers: 2, deviceLimit: 1 };
+  it("绑定激活无可用座位 → BadRequest,不建订单(激活码保持 UNUSED 的前提)", async () => {
+    prisma.gatewayMotherAccount.findFirst.mockResolvedValue(null);
+    const selection = { line: "bind", items: [{ product: "anthropic", level: "max-20x" }], shareUsers: 2, deviceLimit: 1 };
 
     await expect(service.createActivationCodeOrder("cust-1", selection as any)).rejects.toThrow(BadRequestException);
     expect(prisma.planOrder.create).not.toHaveBeenCalled();
