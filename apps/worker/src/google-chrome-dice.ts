@@ -17,7 +17,10 @@ function fields(text: string, separator: string): Map<string, string> {
     if (at < 1) continue;
     const key = part.slice(0, at).trim();
     if (pairs.has(key)) throw new Error("DICE 响应字段重复");
-    pairs.set(key, part.slice(at + 1).trim().replace(/^"(.*)"$/, "$1"));
+    let value: string;
+    try { value = decodeURIComponent(part.slice(at + 1).trim()).replace(/^"(.*)"$/, "$1"); }
+    catch { throw new Error("DICE_FIELD_ENCODING：浏览器授权响应的编码无效"); }
+    pairs.set(key, value);
   }
   return pairs;
 }
@@ -36,7 +39,8 @@ export function parseDiceSignin(value: string): DiceAccount | null {
   if (!/^\d{1,40}$/.test(id) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || /[\s\r\n]/.test(code)) {
     throw new Error("DICE 登录响应格式无效");
   }
-  return { email, id, code, mtls: data.get("mtls_token_binding") === "true" || data.get("mtls_token_binding") === "1" };
+  const mtls = data.get("mtls_token_binding")?.toLowerCase();
+  return { email, id, code, mtls: mtls !== undefined && !["false", "0", ""].includes(mtls) };
 }
 
 /** Intercept before login so Chrome cannot redeem the one-use code before this task. */

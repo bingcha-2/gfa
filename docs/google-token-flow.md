@@ -32,6 +32,8 @@
 
 常见诊断：`DICE_NOT_OBSERVED` / `DICE_NO_CODE` 表示未取得浏览器授权码；`DICE_CONFIG_REQUIRED` 表示需要配置实际浏览器客户端；`DICE_CLIENT_MISMATCH` 表示配置不匹配；`RT_BOUND_TO_KEY` 表示不支持的绑定凭证；`DICE_RESPONSE_RESUME_FAILED` 表示内核无法继续响应。此类结果进入 MANUAL_REVIEW 并保留窗口，无 RT 可导出。普通 Google 交换或续取失败进入 FAILED_FINAL。
 
+协议集成测试可在已安装 Chrome 的机器运行（PowerShell）：`$env:GFA_CHROME_PROTOCOL_TEST='1'; pnpm --filter @gfa/worker exec vitest run src/__tests__/google-chrome-dice.integration.spec.ts`。它用真实 CDP 验证响应接管、继续、cookie 保留与授权头移除；所有 Google 网页和 token 响应均为本地合成，不是 Google 账号验收。
+
 ## 原有普通 OAuth 使用流程
 
 1. 启动 Redis、API、Worker 和 AdsPower，配置 `ADSPOWER_HOST`、`ADSPOWER_API_KEY`、`ADSPOWER_POOL_IDS`。API 与 Worker 使用相同、至少 32 字符的 `JWT_SECRET`。

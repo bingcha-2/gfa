@@ -40,6 +40,13 @@ describe("Chromium DICE response parsing", () => {
     expect(() => parseDiceSignin(`${header},email=other@gmail.com`)).toThrow("重复");
     expect(() => parseDiceSignin(`${header.replaceAll(",", ";")},id=678;email=other@gmail.com`)).toThrow("单账号");
   });
+  it("decodes Google header fields before matching identity and redeeming a code", () => {
+    expect(parseDiceSignin("action=SIGNIN,id=%31%32%33,email=%22owner%2Btest%40gmail.com%22,authorization_code=4%2Fcode%2Bvalue%3D")).toEqual({ email: "owner+test@gmail.com", id: "123", code: "4/code+value=", mtls: false });
+    expect(() => parseDiceSignin(header + "%invalid")).toThrow("DICE_FIELD_ENCODING");
+  });
+  it.each(["TRUE", "TrUe", "1", "unknown"])("fails closed on mTLS marker %s", (value) => {
+    expect(parseDiceSignin(header + `,mtls_token_binding=${value}`)?.mtls).toBe(true);
+  });
 });
 
 describe("DICE interception lifecycle", () => {
