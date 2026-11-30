@@ -2,6 +2,8 @@
 
 入口：管理后台 → 产品账户 → 共享 → **Google 取令牌**（默认 `/console/google-tokens`）。仅 ADMIN、OPERATIONS 和 SUPER_ADMIN 可调用，且需要 `agent_service` 权限。
 
+目标上号/付款 AK、RT 的当前阻点、Stack Overflow / X 补充检索和原生协议差异，见 [2026-11-30 调研记录](google-token-research-2026-11-30.md)。普通 OAuth 的成功结果不代表目标用途已完成。
+
 ## 本机已打开环境的 AK/RT 验证
 
 `pnpm google:tokens:local` 可直接连接本机 AdsPower 中手动打开的指定环境，不依赖 Redis、API、Worker 或 Web 进程。AdsPower 套餐可能限制保存环境列表与自动启动 API；本命令使用 `local-active` 查找已打开的环境。2026-11-30 的本机实测中，免费账户可使用该接口及返回的调试接口，但套餐行为仍以实际返回为准。
