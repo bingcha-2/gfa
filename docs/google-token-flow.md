@@ -2,6 +2,28 @@
 
 入口：管理后台 → 产品账户 → 共享 → **Google 取令牌**（默认 `/console/google-tokens`）。仅 ADMIN、OPERATIONS 和 SUPER_ADMIN 可调用，且需要 `agent_service` 权限。
 
+## 本机已打开环境的 AK/RT 验证
+
+`pnpm google:tokens:local` 可直接连接本机 AdsPower 中手动打开的指定环境，不依赖 Redis、API、Worker 或 Web 进程。AdsPower 套餐可能限制保存环境列表与自动启动 API；本命令使用 `local-active` 查找已打开的环境。2026-11-30 的本机实测中，免费账户可使用该接口及返回的调试接口，但套餐行为仍以实际返回为准。
+
+先构建 `@gfa/shared` 和 `@gfa/server`，在忽略的 `.env.local` 中配置本机信息，原服务器 `.env` 不用修改：
+
+```dotenv
+ADSPOWER_HOST="http://127.0.0.1:50325"
+ADSPOWER_API_KEY="填写本机密钥"
+GOOGLE_RT_TEST_PROFILE_ID="填写测试环境 ID"
+GOOGLE_RT_TEST_EMAIL="owner@gmail.com"
+GOOGLE_RT_LOCAL_PROFILE="antigravity"
+```
+
+1. 在 AdsPower 手动打开该环境，运行 `pnpm google:tokens:local --inspect` 验证连接。
+2. 运行 `pnpm google:tokens:local`，在新标签完成 Google 授权；默认等待 180 秒，可用 `--wait-ms` 设置 1000–300000 毫秒。已有网页会话与其他标签保留。
+3. 命令先交换授权码，核验邮箱，再用真实 RT 续取一次 AK 并再次核验。仅通过后才在忽略的 `data/google-token-exports/google-oauth-*/` 目录保存 `refresh-tokens.json`（下文三字段数组）及 `token-pair.json`（AK、RT、客户端、实际权限、有效期和验证时间）。文件包含明文凭证；控制台只显示状态、实际权限与文件路径。不要分享或提交这些文件。
+
+默认复用项目的 Antigravity 桌面客户端，**只申请 `openid email profile`，不申请 Cloud 权限**。也可以设置 `GOOGLE_RT_LOCAL_PROFILE="custom"`，使用已有 `GOOGLE_TOKEN_CLIENT_ID` / `GOOGLE_TOKEN_CLIENT_SECRET` / `GOOGLE_TOKEN_REDIRECT_URI` / `GOOGLE_TOKEN_SCOPES` 自有配置。自定义回调须为注册匹配的本机 HTTP loopback 地址。授权请求使用随机 state、PKCE S256 和 offline access；回调只接收本任务主页面的精确地址。
+
+2026-11-30 已使用获授权的真实单账号完成普通 OAuth 交换、Google 邮箱核验、RT 续取与上述 JSON 导出。实得权限为 `userinfo.email`、`userinfo.profile` 与 `openid`。同一次验证中，当前 AdsPower 的浏览器账号一致性为 `None`；向项目现有客户端申请 `OAuthLogin` 被 Google 以 `invalid_scope` 拒绝。**普通 OAuth 成功不代表获得浏览器上号或付款凭证**，这两项仍未通过验证，也不会通过 Chrome RT 的专用导出接口冒充成功。原生委托回调的另一次探索返回 `invalid_request`，未纳入可用流程。
+
 ## Chrome RT 单账号验证版
 
 页面默认选择 **Chrome RT 验证**，目标是取得标准 `refresh_token`，用于后续账号上号验证。依据为 Chromium 的 DICE 浏览器账号登录流程，源码参考 `google_apis/gaia/gaia_auth_fetcher.cc` 和 `chrome/browser/signin/dice_response_handler.cc`。源码快照为 `cdfc824160ef2fe0c0be27229ebcb3933d1d062a`。
