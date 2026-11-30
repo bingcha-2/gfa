@@ -5,7 +5,7 @@
  * Console endpoints — called by the web console (auth required).
  */
 
-import { Body, Controller, Delete, Get, Param, Post, Query, Logger } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Delete, Get, Param, Post, Query, Logger } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import { Public } from "../../shared/auth/public.decorator";
 import { AutomationService } from "./automation.service";
@@ -30,6 +30,7 @@ export class AutomationController {
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 500 } })
   async start(@Body() dto: StartAutomationDto) {
+    if (dto.source === "console-google-token") throw new BadRequestException("请使用控制台 Google 取令牌入口");
     return this.automationService.startAutomation(dto.action, {
       email: dto.email,
       password: dto.password,
@@ -60,6 +61,7 @@ export class AutomationController {
   @Public()
   @Throttle({ default: { ttl: 60000, limit: 300 } })
   async repair(@Body() dto: RepairAutomationDto) {
+    if (dto.source === "console-google-token") throw new BadRequestException("请使用控制台 Google 取令牌入口");
     return this.automationService.repairFromStoredCredentials(dto);
   }
 

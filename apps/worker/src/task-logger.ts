@@ -15,7 +15,8 @@ export class TaskLogger {
   constructor(
     private prisma: PrismaClient,
     private taskId: string,
-    private workerId: string
+    private workerId: string,
+    private readonly sanitize?: (message: string) => string,
   ) {}
 
   getTaskId(): string {
@@ -26,7 +27,9 @@ export class TaskLogger {
    * Write a log entry to the TaskLog table.
    */
   async log(level: LogLevel, message: string, extra?: unknown): Promise<void> {
-    const extraStr = extra ? JSON.stringify(extra) : undefined;
+    if (this.sanitize) message = this.sanitize(message);
+    const serializedExtra = extra ? JSON.stringify(extra) : undefined;
+    const extraStr = serializedExtra && this.sanitize ? this.sanitize(serializedExtra) : serializedExtra;
     const ts = new Date().toISOString().slice(11, 23); // HH:mm:ss.SSS
     const prefix = `[${ts}][worker:${this.workerId}][task:${this.taskId}]`;
     const consoleMsg = `${prefix} ${level}: ${message}`;
@@ -79,7 +82,7 @@ export class TaskLogger {
 
     if (error) {
       data.lastErrorCode = error.code ?? null;
-      data.lastErrorMessage = error.message ?? null;
+      data.lastErrorMessage = error.message && this.sanitize ? this.sanitize(error.message) : error.message ?? null;
     } else if (status === "SUCCESS") {
       // Clear stale error fields from previous failed attempts
       data.lastErrorCode = null;

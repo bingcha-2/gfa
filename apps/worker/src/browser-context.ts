@@ -23,7 +23,7 @@ export class WorkerBrowser {
    *
    * @param cdpUrl  Chromium CDP debug websocket URL from AdsPower
    */
-  async connect(cdpUrl: string): Promise<Page> {
+  async connect(cdpUrl: string, options: { preserveSession?: boolean } = {}): Promise<Page> {
     let lastError: any = null;
     const maxAttempts = 5;
     
@@ -57,20 +57,18 @@ export class WorkerBrowser {
     const pages0 = contexts[0].pages();
     const existingPage = pages0.length > 0 ? pages0[0] : await contexts[0].newPage();
 
-    // Clean-slate: clear everything for a fresh login.
-    // AdsPower clears cache on restart, but this ensures a clean state
-    // even if the profile was somehow left open.
-    await contexts[0].clearCookies();
-
-    // Clear localStorage / sessionStorage — navigate briefly then clear
-    try {
-      await existingPage.goto("https://accounts.google.com?hl=en", { waitUntil: "domcontentloaded", timeout: 8_000 });
-      await existingPage.evaluate(() => {
-        try { localStorage.clear(); } catch { /* cross-origin guard */ }
-        try { sessionStorage.clear(); } catch { /* cross-origin guard */ }
-      });
-    } catch {
-      // Non-fatal — if navigate fails, cookies are still cleared
+    // Keep existing processors clean-slate; selected token profiles may reuse login state.
+    if (!options.preserveSession) {
+      await contexts[0].clearCookies();
+      try {
+        await existingPage.goto("https://accounts.google.com?hl=en", { waitUntil: "domcontentloaded", timeout: 8_000 });
+        await existingPage.evaluate(() => {
+          try { localStorage.clear(); } catch { /* cross-origin guard */ }
+          try { sessionStorage.clear(); } catch { /* cross-origin guard */ }
+        });
+      } catch {
+        // Non-fatal — cookies are still cleared if navigation fails.
+      }
     }
 
     // Reuse the same page that was used for cleanup / session check
@@ -190,9 +188,9 @@ export class WorkerBrowser {
    * Disconnect from the browser (does NOT close AdsPower profile).
    * Automatically closes extra tabs before disconnecting.
    */
-  async disconnect(): Promise<void> {
+  async disconnect(options: { preservePages?: boolean } = {}): Promise<void> {
     if (this.browser) {
-      await this.closeExtraPages();
+      if (!options.preservePages) await this.closeExtraPages();
       await this.browser.close().catch(() => {
         // CDP disconnect errors are non-fatal
       });

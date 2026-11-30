@@ -156,6 +156,7 @@ export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar
     {
       label: "共享",
       items: [
+        { id: "google-tokens", title: "Google 取令牌", url: `/${prefix}/google-tokens`, icon: <KeyIcon />, permKey: "agent_service", roleGuard: () => isAdminOrOps },
         { id: "usage-stats", title: "用量与剩余", url: `/${prefix}/usage-stats`, icon: <ActivityIcon />, permKey: "agent_service", roleGuard: () => isAdminOrOps },
         { id: "ban-analysis", title: "封号分析", url: `/${prefix}/ban-analysis`, icon: <ShieldAlertIcon />, permKey: "agent_service", roleGuard: () => isAdminOrOps },
         { id: "activation-codes", title: "激活码管理", url: `/${prefix}/activation-codes`, icon: <KeyIcon />, permKey: "codes", roleGuard: () => isAdminOrOps },

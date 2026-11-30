@@ -215,6 +215,7 @@ export class AutomationService {
       }
     });
     if (!task) throw new NotFoundException("Task not found");
+    if (task.source === "console-google-token") throw new NotFoundException("Task not found");
 
     // Parse result from payload if task reached a terminal state
     let result: Record<string, unknown> | undefined;

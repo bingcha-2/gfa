@@ -701,7 +701,7 @@ export async function gmailLogin(
       // MUST be checked BEFORE phone challenge, because the selection page contains
       // data-challengetype="12" elements that falsely trigger phone detection.
       if (roundUrl.includes("challenge/selection")) {
-        await logger.log("INFO", `[gmail-login] ✅ MATCHED challenge/selection URL. totpSecret=${totpSecret ? 'YES(' + totpSecret.substring(0,4) + '...)' : 'NO'}`);
+        await logger.log("INFO", `[gmail-login] Challenge selection page; TOTP configured: ${Boolean(totpSecret)}`);
 
         const pageActualContent = await waitForChallengeSelectionState(page, logger);
 

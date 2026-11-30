@@ -15,7 +15,10 @@
 
 import { Job, UnrecoverableError } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import type { AutomationPayload } from "@gfa/shared";
+import {
+  GOOGLE_TOKEN_SOURCE, googleOAuthRandom, googleOAuthChallenge, requestGoogleToken, sealGoogleToken,
+  type AutomationPayload, type GoogleTokenOAuthConfig, type GoogleTokenResult,
+} from "@gfa/shared";
 
 import { AdsPowerClient } from "../adspower-client";
 import { BrowserPool } from "../browser-pool";
@@ -66,6 +69,7 @@ export async function processAutomation(
   const { prisma, adspower, pool, workerId } = deps;
   const { action, credentials, phones, profileId: requestedProfileId, keepBrowserOpenOnChallenge, source } = job.data;
   const taskId = job.data.taskId ?? job.id ?? job.name;
+  const isGoogleToken = source === GOOGLE_TOKEN_SOURCE;
   const isRosettaAccountRepair = source === "rosetta-account-repair";
   const isRosettaAccountAutoImport = source === "rosetta-account-auto-import";
   const isCaptchaUnblock = source === "captcha-unblock" || source === "captcha-unblock-phase2";
@@ -81,7 +85,20 @@ export async function processAutomation(
     return;
   }
 
-  const logger = new TaskLogger(prisma, taskId, workerId);
+  const logger = new TaskLogger(prisma, taskId, workerId, isGoogleToken ? (message) => {
+    // OAuth URLs contain one-time codes and state; never retain them in task logs.
+    let safe = message.replace(/https?:\/\/[^\s<>"']+/g, (raw) => {
+      try { const url = new URL(raw); return url.origin + url.pathname; } catch { return "[URL]"; }
+    });
+    for (const secret of [credentials.password, credentials.totpSecret, job.data.googleTokenOAuth?.clientSecret]) {
+      if (secret) {
+        safe = safe.split(secret).join("[REDACTED]");
+        safe = safe.split(JSON.stringify(secret).slice(1, -1)).join("[REDACTED]");
+      }
+    }
+    safe = safe.replace(/(?:fill|pressSequentially)\(["'][\s\S]*?["']\)/g, "fill([REDACTED])");
+    return safe;
+  } : undefined);
 
   // Guard: skip if this task already reached a terminal state.
   // This prevents stalled-job retries from re-running a completed OAuth flow.
@@ -119,12 +136,21 @@ export async function processAutomation(
   const accountLockKey = dbAccount?.id ?? `email:${credentials.email.toLowerCase()}`;
 
   try {
+    if (isGoogleToken && (!job.data.googleTokenOAuth || (process.env.JWT_SECRET || "").length < 32)) {
+      throw new Error("Google 取令牌缺少 OAuth 配置或 Worker JWT_SECRET，API 与 Worker 密钥必须保持一致");
+    }
 
     // Acquire profile + open AdsPower browser (retries other profiles on failure)
     const acquired = requestedProfileId
       ? await pool.acquireSpecificAndOpen(workerId, accountLockKey, requestedProfileId, adspower)
       : await pool.acquireAndOpen(workerId, accountLockKey, adspower);
     profileId = acquired.profileId;
+    if (isGoogleToken) {
+      const task = await prisma.task.findUnique({ where: { id: taskId }, select: { payload: true } });
+      await prisma.task.update({ where: { id: taskId }, data: {
+        payload: JSON.stringify({ ...JSON.parse(task?.payload || "{}"), profileId }),
+      } });
+    }
     stopHeartbeat = pool.startHeartbeat(profileId, accountLockKey, workerId);
     await logger.log(
       "INFO",
@@ -132,13 +158,14 @@ export async function processAutomation(
     );
 
     await logger.updateStatus("RUNNING");
-    const page = await browser.connect(acquired.debugUrl);
+    const page = await browser.connect(acquired.debugUrl, { preserveSession: isGoogleToken && Boolean(requestedProfileId) });
 
     // Build LoginCredentials from payload
     const loginCreds: LoginCredentials = {
       loginEmail: credentials.email,
       loginPassword: credentials.password,
       totpSecret: credentials.totpSecret,
+      recoveryEmail: credentials.recoveryEmail,
     };
 
     let repairPhones = phones;
@@ -164,7 +191,7 @@ export async function processAutomation(
     await logger.log("INFO", `Logging in as ${credentials.email}`);
     const captchaUnblockWaitMs = 10 * 60 * 1000; // 10 minutes for manual CAPTCHA
     let loginResult = await gmailLogin(page, loginCreds, logger, {
-      manualChallengeWaitMs: isCaptchaUnblock
+      manualChallengeWaitMs: isGoogleToken ? 3 * 60_000 : isCaptchaUnblock
         ? captchaUnblockWaitMs
         : isRosettaAccountMaintenance
           ? ROSETTA_REPAIR_MANUAL_WAIT_MS
@@ -282,6 +309,23 @@ export async function processAutomation(
     // Step 2: Dispatch to action handler
     switch (action) {
       case "oauth":
+        if (isGoogleToken) {
+          await logger.log("INFO", "正在授权并获取 Google token");
+          const token = await doOAuthForToken(page, loginCreds, logger, job.data.googleTokenOAuth);
+          if (!token) {
+            keepBrowserOpen = true;
+            await logger.updateStatus("MANUAL_REVIEW", { code: "OAUTH_INCOMPLETE", message: "授权尚未完成。请在 AdsPower 中核对验证提示，处理后关闭浏览器并重新发起。" });
+            break;
+          }
+          const task = await prisma.task.findUnique({ where: { id: taskId }, select: { payload: true } });
+          await prisma.task.update({ where: { id: taskId }, data: { payload: JSON.stringify({
+            ...JSON.parse(task?.payload || "{}"),
+            tokenCiphertext: await sealGoogleToken(token as GoogleTokenResult, process.env.JWT_SECRET || "", taskId),
+          }) } });
+          await logger.updateStatus("SUCCESS");
+          await logger.log("INFO", "Google token 已获取，邮箱核验通过");
+          break;
+        }
         // Captcha-unblock: login success is sufficient — no OAuth needed.
         // The goal is just to verify the account can log in past CAPTCHA.
         if (isCaptchaUnblock) {
@@ -417,14 +461,14 @@ export async function processAutomation(
       return;
     }
 
-    const failureStatus = isRosettaAccountRepair ? "FAILED_FINAL" : "FAILED_RETRYABLE";
+    const failureStatus = isRosettaAccountRepair || isGoogleToken ? "FAILED_FINAL" : "FAILED_RETRYABLE";
     await logger.updateStatus(failureStatus, {
       code: profileId ? "AUTOMATION_ERROR" : "PROFILE_ACQUIRE_FAILED",
       message: errMsg,
     });
 
-    if (isRosettaAccountRepair) {
-      throw new UnrecoverableError(errMsg);
+    if (isRosettaAccountRepair || isGoogleToken) {
+      throw new UnrecoverableError(isGoogleToken ? "Google 取令牌失败，请查看控制台任务状态" : errMsg);
     }
     throw error;
   } finally {
@@ -440,7 +484,7 @@ export async function processAutomation(
     }
 
     stopHeartbeat?.();
-    await browser.disconnect().catch(() => {});
+    await browser.disconnect({ preservePages: isGoogleToken && keepBrowserOpen }).catch(() => {});
     if (keepBrowserOpen) {
       try {
         await logger.log(
@@ -535,35 +579,60 @@ function watchManualRepairProfileClose(args: {
  * Returns { access_token, refresh_token, ... } or null on failure.
  * Separated from handleOAuth so phone-verify can also obtain a token.
  */
-async function doOAuthForToken(
+export async function doOAuthForToken(
   page: import("playwright").Page,
   credentials: LoginCredentials,
-  logger: TaskLogger
+  logger: TaskLogger,
+  standalone?: GoogleTokenOAuthConfig,
 ): Promise<{ access_token: string; refresh_token: string; expires_in: number; email: string } | null> {
-  const REDIRECT_URI = "http://127.0.0.1:19876/oauth-callback";
+  const REDIRECT_URI = standalone?.redirectUri || "http://127.0.0.1:19876/oauth-callback";
+  const state = googleOAuthRandom();
+  const codeVerifier = googleOAuthRandom();
 
   // Build OAuth URL
   const oauthParams = new URLSearchParams({
-    client_id: OAUTH_CLIENT_ID,
+    client_id: standalone?.clientId || OAUTH_CLIENT_ID,
     redirect_uri: REDIRECT_URI,
     response_type: "code",
-    scope: SCOPES,
+    scope: standalone?.scope || SCOPES,
     access_type: "offline",
     prompt: "consent",
     include_granted_scopes: "true",
-    state: `automation-${Date.now()}`,
+    state,
     hl: "en",
   });
+  if (standalone) {
+    oauthParams.set("code_challenge", await googleOAuthChallenge(codeVerifier));
+    oauthParams.set("code_challenge_method", "S256");
+    oauthParams.set("login_hint", credentials.loginEmail);
+  }
   const oauthUrl = `${AUTH_URL}?${oauthParams.toString()}`;
 
   let authCode: string | null = null;
+  let callbackError = "";
+  const redirect = new URL(REDIRECT_URI);
+  const callbackPattern = standalone
+    ? (url: URL) => url.origin === redirect.origin && url.pathname === redirect.pathname
+    : "**/oauth-callback**";
+  const capture = (raw: string): string | null => {
+    try {
+      const url = new URL(raw);
+      if (standalone && (url.origin !== redirect.origin || url.pathname !== redirect.pathname)) return null;
+      if (standalone && (url.searchParams.getAll("state").length !== 1 || url.searchParams.get("state") !== state)) {
+        callbackError = "Google OAuth state 不匹配，请重新发起授权";
+        return null;
+      }
+      if (url.searchParams.has("error")) { callbackError = "Google 授权已取消或被拒绝，请重新授权"; return null; }
+      if (standalone && url.searchParams.getAll("code").length !== 1) return null;
+      return url.searchParams.get("code");
+    } catch { return null; }
+  };
 
-  await page.route("**/oauth-callback**", async (route) => {
+  await page.route(callbackPattern, async (route) => {
     const reqUrl = route.request().url();
     await logger.log("DEBUG", `[oauth] Intercepted redirect: ${reqUrl}`);
     try {
-      const url = new URL(reqUrl);
-      const code = url.searchParams.get("code");
+      const code = capture(reqUrl);
       if (code) {
         authCode = code;
         await logger.log("INFO", "Authorization code captured via route interception");
@@ -578,6 +647,7 @@ async function doOAuthForToken(
     });
   });
 
+  try {
   await page.goto(oauthUrl, {
     waitUntil: "domcontentloaded",
     timeout: 60000,
@@ -586,7 +656,10 @@ async function doOAuthForToken(
   await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
 
   // Handle OAuth consent flow (up to 15 attempts)
-  for (let attempt = 0; attempt < 15; attempt++) {
+  const consentDeadline = Date.now() + 4 * 60_000;
+  for (let attempt = 0; attempt < (standalone ? 80 : 15); attempt++) {
+    if (callbackError) throw new Error(callbackError);
+    if (standalone && Date.now() >= consentDeadline) break;
     if (authCode) {
       await logger.log("INFO", "Auth code already captured, breaking out of consent loop");
       break;
@@ -596,13 +669,12 @@ async function doOAuthForToken(
     await logger.log("DEBUG", `[oauth] Consent loop attempt ${attempt + 1}, URL: ${nowUrl.substring(0, 120)}`);
 
     // Fallback: check page.url() in case route interception didn't fire
-    if (
+    if (standalone || (
       nowUrl.startsWith("http://127.0.0.1:19876") ||
       nowUrl.startsWith("http://localhost")
-    ) {
+    )) {
       try {
-        const url = new URL(nowUrl);
-        const code = url.searchParams.get("code");
+        const code = capture(nowUrl);
         if (code) {
           authCode = code;
           await logger.log("INFO", "Authorization code received from page URL");
@@ -708,7 +780,7 @@ async function doOAuthForToken(
       const firstAccount = page.locator(
         'ul li[role="presentation"], div[data-authuser], div.JDAKTe'
       );
-      if ((await firstAccount.count()) > 0) {
+      if (!standalone && (await firstAccount.count()) > 0) {
         await firstAccount.first().click();
         await logger.log("INFO", "Selected first account from chooser");
         await page.waitForTimeout(3000);
@@ -788,7 +860,9 @@ async function doOAuthForToken(
   }
 
   // Clean up route handler
-  await page.unroute("**/oauth-callback**").catch(() => {});
+  } finally {
+    await page.unroute(callbackPattern).catch(() => {});
+  }
 
   // Final URL check (fallback)
   if (!authCode) {
@@ -799,14 +873,20 @@ async function doOAuthForToken(
       finalUrl.startsWith("http://localhost")
     ) {
       try {
-        authCode = new URL(finalUrl).searchParams.get("code");
+        authCode = capture(finalUrl);
       } catch {}
     }
   }
 
+  if (callbackError) throw new Error(callbackError);
+
   if (!authCode) {
     await logger.log("WARN", "OAuth consent flow did not produce an auth code");
     return null;
+  }
+
+  if (standalone) {
+    return requestGoogleToken(standalone, { code: authCode, codeVerifier }, credentials.loginEmail);
   }
 
   // Exchange code for tokens
