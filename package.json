@@ -36,6 +36,7 @@
     "test:go": "cd apps/app && go test ./...",
     "test:frontend": "pnpm --dir apps/app/frontend test",
     "sync:pricing": "node scripts/sync-pricing.mjs",
+    "google:tokens:local": "node scripts/google-token-local.mjs",
     "test:pricing-sync": "node scripts/sync-pricing.mjs --check"
   },
   "dependencies": {

@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, NotFoundException, ServiceUnavailableE
 import { InjectQueue } from "@nestjs/bullmq";
 import { Queue } from "bullmq";
 import {
-  GOOGLE_TOKEN_SOURCE, QUEUE_NAMES, TASK_TYPES, openGoogleToken, sealGoogleToken, requestGoogleToken,
+  GOOGLE_TOKEN_SOURCE, GOOGLE_CHROME_LOGIN_SCOPE, QUEUE_NAMES, TASK_TYPES, openGoogleToken, sealGoogleToken, requestGoogleToken, requestChromeDiceToken,
   type AutomationPayload, type GoogleTokenOAuthConfig, type GoogleTokenProfile,
 } from "@gfa/shared";
 import { PrismaService } from "../../shared/prisma/prisma.service";
@@ -25,6 +25,13 @@ export class GoogleTokenService {
   }
 
   private oauth(profile: GoogleTokenProfile): GoogleTokenOAuthConfig {
+    if (profile === "chrome-dice") {
+      const clientId = process.env.GOOGLE_CHROME_CLIENT_ID?.trim() || "";
+      const clientSecret = process.env.GOOGLE_CHROME_CLIENT_SECRET?.trim() || undefined;
+      if (Boolean(clientId) !== Boolean(clientSecret)) throw new BadRequestException("Chrome RT 客户端 ID 与密钥必须同时配置；两项都留空时只诊断浏览器支持情况");
+      if (clientId && !/^[a-zA-Z0-9.-]{1,200}\.apps\.googleusercontent\.com$/.test(clientId)) throw new BadRequestException("GOOGLE_CHROME_CLIENT_ID 格式无效");
+      return { profile, clientId, clientSecret, redirectUri: "", scope: GOOGLE_CHROME_LOGIN_SCOPE };
+    }
     if (profile === "antigravity") {
       return { profile, ...resolveOAuthCredentials(), redirectUri: "http://127.0.0.1:19876/oauth-callback", scope: "openid email profile https://www.googleapis.com/auth/cloud-platform" };
     }
@@ -43,12 +50,13 @@ export class GoogleTokenService {
   }
 
   config() {
-    return { profiles: (["antigravity", "custom"] as const).map((profile) => {
+    const labels = { antigravity: "Antigravity", custom: "自定义 Google OAuth", "chrome-dice": "Chrome RT 验证" };
+    return { profiles: (["antigravity", "custom", "chrome-dice"] as const).map((profile) => {
       try {
         const { clientSecret: _secret, ...config } = this.oauth(profile);
-        return { ...config, available: true, label: profile === "antigravity" ? "Antigravity" : "自定义 Google OAuth" };
+        return { ...config, available: true, readyForExchange: profile !== "chrome-dice" || Boolean(config.clientId), label: labels[profile] };
       } catch (error) {
-        return { profile, available: false, label: "自定义 Google OAuth", error: error instanceof Error ? error.message : "配置无效" };
+        return { profile, available: false, label: labels[profile], error: error instanceof Error ? error.message : "配置无效" };
       }
     }) };
   }
@@ -108,6 +116,20 @@ export class GoogleTokenService {
     };
   }
 
+  async export(taskIds: string[]) {
+    // All-or-nothing: do not mix generic OAuth RTs into the browser-login export.
+    const rows = await Promise.all(taskIds.map(async (id) => {
+      const task = await this.status(id);
+      const result = task.result;
+      if (task.status !== "SUCCESS" || result?.profile !== "chrome-dice" || !result.refresh_token || !result.refresh_verified_at || !result.account_id) {
+        throw new BadRequestException("只能导出成功获取并通过续取核验的 Chrome RT 任务");
+      }
+      return { email: result.email, refresh_token: result.refresh_token, aux_email: result.aux_email || "null" };
+    }));
+    if (new Set(rows.map((row) => row.email)).size !== rows.length) throw new BadRequestException("导出列表中同一邮箱只能选择一个任务");
+    return rows;
+  }
+
   refresh(taskId: string): Promise<unknown> {
     const running = this.refreshing.get(taskId);
     if (running) return running;
@@ -126,7 +148,12 @@ export class GoogleTokenService {
     const config = this.oauth(previous.profile);
     if (config.clientId !== previous.client_id) throw new BadRequestException("OAuth 客户端已更换，请重新授权");
     let result;
-    try { result = await requestGoogleToken({ ...config, scope: previous.scope }, { refreshToken: previous.refresh_token }, previous.email); }
+    try {
+      result = previous.profile === "chrome-dice"
+        ? await requestChromeDiceToken(config, { refreshToken: previous.refresh_token, accountId: previous.account_id || "" }, previous.email)
+        : await requestGoogleToken({ ...config, scope: previous.scope }, { refreshToken: previous.refresh_token }, previous.email);
+      if (previous.aux_email) result.aux_email = previous.aux_email;
+    }
     catch (error) { throw new BadRequestException(error instanceof Error ? error.message : "刷新失败，请重新授权"); }
     await this.prisma.task.update({ where: { id: taskId }, data: {
       payload: JSON.stringify({ ...meta, tokenCiphertext: await sealGoogleToken(result, secret, taskId) }),

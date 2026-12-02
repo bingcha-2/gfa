@@ -16,7 +16,7 @@
 import { Job, UnrecoverableError } from "bullmq";
 import { PrismaClient } from "@prisma/client";
 import {
-  GOOGLE_TOKEN_SOURCE, googleOAuthRandom, googleOAuthChallenge, requestGoogleToken, sealGoogleToken,
+  GOOGLE_TOKEN_SOURCE, googleOAuthRandom, googleOAuthChallenge, requestGoogleToken, requestChromeDiceToken, sealGoogleToken,
   type AutomationPayload, type GoogleTokenOAuthConfig, type GoogleTokenResult,
 } from "@gfa/shared";
 
@@ -29,6 +29,7 @@ import { handleLoginResult } from "../handle-login-result";
 import { handlePhoneVerification, isVerificationPage } from "../phone-verification";
 import { generateTOTP, totpSecondsRemaining, currentTotpWindow, lastUsedTotpWindow, markTotpUsed } from "../totp";
 import { captureStepScreenshot } from "../screenshot-capture";
+import { startChromeDiceCapture } from "../google-chrome-dice";
 
 /** Max time for the entire accept-invite flow (5 min), well under BullMQ lockDuration (10 min). */
 const ACCEPT_INVITE_TIMEOUT_MS = 5 * 60 * 1000;
@@ -120,6 +121,7 @@ export async function processAutomation(
   let profileId: string | null = null;
   let stopHeartbeat: (() => void) | null = null;
   let keepBrowserOpen = false;
+  let diceCapture: Awaited<ReturnType<typeof startChromeDiceCapture>> | null = null;
 
   // Look up the Account record by email so we use the same lock key
   // (account.id) as invite/sync/remove/replace processors.
@@ -158,7 +160,12 @@ export async function processAutomation(
     );
 
     await logger.updateStatus("RUNNING");
-    const page = await browser.connect(acquired.debugUrl, { preserveSession: isGoogleToken && Boolean(requestedProfileId) });
+    const isChromeRt = isGoogleToken && job.data.googleTokenOAuth?.profile === "chrome-dice";
+    const page = await browser.connect(acquired.debugUrl, { preserveSession: isChromeRt || (isGoogleToken && Boolean(requestedProfileId)) });
+    if (isChromeRt) {
+      diceCapture = await startChromeDiceCapture(page, job.data.googleTokenOAuth!, credentials.email);
+      await logger.log("INFO", job.data.googleTokenOAuth!.clientId ? "Chrome RT 验证已启动，将核对浏览器客户端和账号" : "当前为 Chrome RT 诊断模式：尚未配置浏览器 OAuth 客户端，不会获取或导出 RT");
+    }
 
     // Build LoginCredentials from payload
     const loginCreds: LoginCredentials = {
@@ -310,8 +317,16 @@ export async function processAutomation(
     switch (action) {
       case "oauth":
         if (isGoogleToken) {
-          await logger.log("INFO", "正在授权并获取 Google token");
-          const token = await doOAuthForToken(page, loginCreds, logger, job.data.googleTokenOAuth);
+          await logger.log("INFO", diceCapture ? "正在核对 Chrome 登录授权与 RT 续取能力" : "正在授权并获取 Google token");
+          let token;
+          if (diceCapture) {
+            const initial = await diceCapture.finish();
+            await diceCapture.dispose();
+            token = await requestChromeDiceToken(job.data.googleTokenOAuth!, { refreshToken: initial.refresh_token, accountId: initial.account_id! }, initial.email);
+            token.aux_email = credentials.recoveryEmail?.trim() || "null";
+          } else {
+            token = await doOAuthForToken(page, loginCreds, logger, job.data.googleTokenOAuth);
+          }
           if (!token) {
             keepBrowserOpen = true;
             await logger.updateStatus("MANUAL_REVIEW", { code: "OAUTH_INCOMPLETE", message: "授权尚未完成。请在 AdsPower 中核对验证提示，处理后关闭浏览器并重新发起。" });
@@ -323,7 +338,7 @@ export async function processAutomation(
             tokenCiphertext: await sealGoogleToken(token as GoogleTokenResult, process.env.JWT_SECRET || "", taskId),
           }) } });
           await logger.updateStatus("SUCCESS");
-          await logger.log("INFO", "Google token 已获取，邮箱核验通过");
+          await logger.log("INFO", diceCapture ? "标准 RT 已获取，账号与续取核验通过；目标上号工具兼容性仍待验证" : "Google token 已获取，邮箱核验通过");
           break;
         }
         // Captcha-unblock: login success is sufficient — no OAuth needed.
@@ -461,6 +476,11 @@ export async function processAutomation(
       return;
     }
 
+    if (diceCapture && /^(DICE_[A-Z_]+|RT_BOUND_TO_KEY)[：:]/.test(errMsg)) {
+      keepBrowserOpen = true;
+      await logger.updateStatus("MANUAL_REVIEW", { code: errMsg.split(/[：:]/, 1)[0], message: errMsg });
+      return;
+    }
     const failureStatus = isRosettaAccountRepair || isGoogleToken ? "FAILED_FINAL" : "FAILED_RETRYABLE";
     await logger.updateStatus(failureStatus, {
       code: profileId ? "AUTOMATION_ERROR" : "PROFILE_ACQUIRE_FAILED",
@@ -472,6 +492,7 @@ export async function processAutomation(
     }
     throw error;
   } finally {
+    await diceCapture?.dispose();
     // ── Stabilization delay before closing browser ──
     // After phone verification / QR scan / OAuth, Google's redirect chain may
     // still be in-flight. Give the browser extra time to settle so the

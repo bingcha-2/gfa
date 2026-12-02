@@ -11,6 +11,31 @@ beforeEach(() => { sessionStorage.clear(); vi.clearAllMocks(); });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe("Google token operator workflow", () => {
+  it("defaults to Chrome diagnostic mode and does not offer export for an unsupported browser", async () => {
+    mocks.request.mockImplementation(async (path: string) => path.endsWith("config") ? { profiles: [{ profile: "chrome-dice", label: "Chrome RT 验证", available: true, readyForExchange: false }] } : { taskId: "manual", status: "MANUAL_REVIEW", email: token.email, error: "DICE_NOT_OBSERVED", logs: [] });
+    sessionStorage.setItem("console.google-token.task", "manual");
+    render(<GoogleTokensPage />);
+    expect(await screen.findByText(/尚未配置浏览器客户端/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "检测浏览器 RT 支持" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "导出 RT JSON" })).not.toBeInTheDocument();
+  });
+  it("exports through the protected endpoint and shows renewal and login as separate states", async () => {
+    sessionStorage.setItem("console.google-token.task", "verified");
+    const rows = [{ email: token.email, refresh_token: "1//private-rt", aux_email: "null" }];
+    mocks.request.mockImplementation(async (path: string) => path.endsWith("config") ? config : path.endsWith("export") ? rows : { taskId: "verified", status: "SUCCESS", email: token.email, result: { ...token, profile: "chrome-dice", refresh_verified_at: Date.now() }, logs: [] });
+    const create = vi.fn().mockReturnValue("blob:test");
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: create });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    render(<GoogleTokensPage />);
+    expect(await screen.findByText(/RT 续取：已核验/)).toHaveTextContent("上号兼容性：待目标工具验证");
+    fireEvent.click(screen.getByRole("button", { name: "导出 RT JSON" }));
+    await waitFor(() => expect(mocks.request).toHaveBeenCalledWith("google-tokens/export", { method: "POST", body: { taskIds: ["verified"] } }));
+    await waitFor(() => expect(click).toHaveBeenCalledOnce());
+    expect(create).toHaveBeenCalledOnce();
+    expect(JSON.stringify(sessionStorage)).not.toContain("private-rt");
+    click.mockRestore();
+  });
   it("starts, shows the result masked and clears sensitive form fields", async () => {
     mocks.request.mockImplementation(async (path: string) => {
       if (path.endsWith("config")) return config;

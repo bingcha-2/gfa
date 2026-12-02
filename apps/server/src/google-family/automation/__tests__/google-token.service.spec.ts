@@ -20,6 +20,8 @@ beforeEach(() => {
   vi.stubEnv("GOOGLE_TOKEN_CLIENT_SECRET", "oauth-secret");
   vi.stubEnv("GOOGLE_TOKEN_REDIRECT_URI", "http://127.0.0.1:19876/oauth-callback");
   vi.stubEnv("GOOGLE_TOKEN_SCOPES", "");
+  vi.stubEnv("GOOGLE_CHROME_CLIENT_ID", "");
+  vi.stubEnv("GOOGLE_CHROME_CLIENT_SECRET", "");
   prisma = { task: { findMany: vi.fn().mockResolvedValue([]), create: vi.fn().mockResolvedValue({ id: "task-1" }), update: vi.fn().mockResolvedValue({}), findUnique: vi.fn() } };
   queue = { add: vi.fn().mockResolvedValue({}) };
   service = new GoogleTokenService(prisma, queue);
@@ -27,6 +29,31 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("Google token console", () => {
+  it("offers diagnostic mode until browser client credentials are configured", async () => {
+    expect(service.config().profiles.find((p) => p.profile === "chrome-dice")).toMatchObject({ available: true, readyForExchange: false });
+    await service.start({ ...dto, oauthProfile: "chrome-dice" });
+    expect(queue.add.mock.calls[0][1].googleTokenOAuth).toMatchObject({ profile: "chrome-dice", clientId: "", redirectUri: "" });
+    vi.stubEnv("GOOGLE_CHROME_CLIENT_ID", "12345.apps.googleusercontent.com");
+    expect(service.config().profiles.find((p) => p.profile === "chrome-dice")?.available).toBe(false);
+    vi.stubEnv("GOOGLE_CHROME_CLIENT_SECRET", "browser-secret");
+    expect(service.config().profiles.find((p) => p.profile === "chrome-dice")).toMatchObject({ readyForExchange: true });
+    expect(JSON.stringify(service.config())).not.toContain("browser-secret");
+  });
+  it("exports the requested JSON schema only for verified browser RTs", async () => {
+    const verified: GoogleTokenResult = { ...result, profile: "chrome-dice", account_id: "12345", refresh_token: "1//real-rt", refresh_verified_at: Date.now(), aux_email: "recovery@example.com", login_status: "not_tested" };
+    prisma.task.findUnique.mockResolvedValue({ source: GOOGLE_TOKEN_SOURCE, status: "SUCCESS", payload: JSON.stringify({ tokenCiphertext: await sealGoogleToken(verified, secret, "task-1") }), logs: [] });
+    expect(await service.export(["task-1"])).toEqual([{ email: result.email, refresh_token: "1//real-rt", aux_email: "recovery@example.com" }]);
+    for (const unverified of [result, { ...verified, refresh_verified_at: undefined }]) {
+      prisma.task.findUnique.mockResolvedValue({ source: GOOGLE_TOKEN_SOURCE, status: "SUCCESS", payload: JSON.stringify({ tokenCiphertext: await sealGoogleToken(unverified, secret, "task-1") }), logs: [] });
+      await expect(service.export(["task-1"])).rejects.toThrow("续取核验");
+    }
+  });
+  it("exports the literal null string for absent auxiliary email and rejects duplicate accounts", async () => {
+    const verified: GoogleTokenResult = { ...result, profile: "chrome-dice", account_id: "12345", refresh_verified_at: Date.now() };
+    prisma.task.findUnique.mockImplementation(async ({ where }: any) => ({ source: GOOGLE_TOKEN_SOURCE, status: "SUCCESS", payload: JSON.stringify({ tokenCiphertext: await sealGoogleToken(verified, secret, where.id) }), logs: [] }));
+    expect(await service.export(["task-1"])).toEqual([{ email: result.email, refresh_token: result.refresh_token, aux_email: "null" }]);
+    await expect(service.export(["task-1", "task-2"])).rejects.toThrow("同一邮箱");
+  });
   it("requires an operator role and permission and never publishes the client secret", () => {
     expect(Reflect.getMetadata(ROLES_KEY, GoogleTokenController)).toEqual(["ADMIN", "OPERATIONS"]);
     expect(Reflect.getMetadata(PERMISSIONS_KEY, GoogleTokenController)).toEqual(["agent_service"]);
