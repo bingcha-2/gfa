@@ -15,12 +15,19 @@ import type { TaskStatusValue } from "@gfa/shared";
 type LogLevel = "INFO" | "WARN" | "ERROR" | "DEBUG";
 
 export class TaskLogger {
+  private token?: string;
+  private readonly sanitize?: (message: string) => string;
+
   constructor(
     private prisma: PrismaClient,
     private taskId: string,
     private workerId: string,
-    private token?: string,
-  ) {}
+    tokenOrSanitize?: string | ((message: string) => string),
+    sanitize?: (message: string) => string,
+  ) {
+    this.token = typeof tokenOrSanitize === "string" ? tokenOrSanitize : undefined;
+    this.sanitize = typeof tokenOrSanitize === "function" ? tokenOrSanitize : sanitize;
+  }
 
   async checkCancelled() {
     const task = await this.prisma.task.findUnique({
@@ -56,16 +63,20 @@ export class TaskLogger {
    * Write a log entry to the TaskLog table.
    */
   async log(level: LogLevel, message: string, extra?: unknown): Promise<void> {
+    if (this.sanitize) message = this.sanitize(message);
     message = safeTaskText(message);
-    const extraStr = extra
+    let extraStr = extra
       ? JSON.stringify(extra, (key, value) =>
           /password|token|secret|cookie|totp/i.test(key)
             ? "[hidden]"
             : typeof value === "string"
-              ? safeTaskText(value)
+              ? safeTaskText(this.sanitize ? this.sanitize(value) : value)
               : value,
         )
       : undefined;
+    if (extraStr && this.sanitize) {
+      extraStr = this.sanitize(extraStr);
+    }
     const ts = new Date().toISOString().slice(11, 23); // HH:mm:ss.SSS
     const prefix = `[${ts}][worker:${this.workerId}][task:${this.taskId}]`;
     const consoleMsg = `${prefix} ${level}: ${message}`;
@@ -117,9 +128,9 @@ export class TaskLogger {
 
     if (error) {
       data.lastErrorCode = error.code ?? null;
-      data.lastErrorMessage = error.message
-        ? safeTaskText(error.message)
-        : null;
+      const sanitizedErr =
+        error.message && this.sanitize ? this.sanitize(error.message) : error.message;
+      data.lastErrorMessage = sanitizedErr ? safeTaskText(sanitizedErr) : null;
     } else if (status === "SUCCESS") {
       // Clear stale error fields from previous failed attempts
       data.lastErrorCode = null;

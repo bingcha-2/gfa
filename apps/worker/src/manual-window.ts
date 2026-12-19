@@ -13,7 +13,7 @@ export function defaultManualWaitMs() {
 // Only change the window containing this task's tab. Other AdsPower profiles
 // may belong to the user or concurrently running jobs.
 export async function setTaskWindow(page: Page, state: "normal" | "minimized") {
-  if (!manualWindowEnabled() || page.isClosed()) return false;
+  if (!manualWindowEnabled() || (typeof page.isClosed === "function" && page.isClosed())) return false;
   try {
     const session = await page.context().newCDPSession(page);
     try {

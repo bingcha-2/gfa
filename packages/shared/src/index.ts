@@ -140,7 +140,11 @@ export type AutomationPayload = {
     familyGroupId: string;
     childId: string;
   };
+  /** Internal console-only token extraction. Never accepted from public DTOs. */
+  googleTokenOAuth?: import("./google-token-flow").GoogleTokenOAuthConfig;
 };
+
+export * from "./google-token-flow";
 
 // Redis key prefixes used by worker infrastructure
 export const REDIS_KEYS = {

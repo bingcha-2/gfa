@@ -209,6 +209,7 @@ export type TaskSummary = {
     banned: boolean;
     health: AccountSummary["health"];
     autoCheckNote?: string | null;
+    autoCheckAt?: string | null;
     membershipStatus?: string | null;
     motherEmail?: string | null;
   }[];

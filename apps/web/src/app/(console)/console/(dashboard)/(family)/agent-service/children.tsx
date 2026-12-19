@@ -593,7 +593,7 @@ export function Children({ advanced }: { advanced: () => void }) {
     <SheetHeader><SheetTitle>{preview?.title} · {preview?.lines.length} 个子号</SheetTitle><SheetDescription>请核对每个子号的家庭组。已提交给 Google 的变更无法自动撤回。</SheetDescription></SheetHeader>
     <ol className="divide-y px-5">{preview?.lines.map(line=><li className="break-all text-sm py-3" key={line}>{line}</li>)}</ol>
     <div className="flex gap-2 p-5"><Button disabled={busy} onClick={()=>void submitPreview()}>确认提交</Button><Button variant="outline" disabled={busy} onClick={()=>setPreview(undefined)}>返回修改</Button></div></SheetContent></Sheet>
-    {loading ? <p>正在读取名单…</p> : failed ? <Button variant="outline" onClick={load}>重新加载名单</Button> :
+    {loading ? <p>正在读取名单…</p> : failed ? <Button variant="outline" onClick={() => void load()}>重新加载名单</Button> :
       !rows.length ? <div className="flex flex-1 flex-col items-center justify-center gap-4 pb-[12vh]">
         <span className="rounded-2xl bg-accent p-5 text-accent-foreground"><Users className="size-9" /></span>
         <h2 className="text-xl font-semibold">添加第一个子号</h2>

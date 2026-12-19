@@ -9,6 +9,8 @@ import { AgentAccountController } from "./agent-account.controller";
 import { AgentAccountService } from "./agent-account.service";
 import { FamilyOpsController } from "./family-ops.controller";
 import { FamilyOpsService } from "./family-ops.service";
+import { GoogleTokenController } from "./google-token.controller";
+import { GoogleTokenService } from "./google-token.service";
 
 @Module({
   imports: [
@@ -18,8 +20,8 @@ import { FamilyOpsService } from "./family-ops.service";
       { name: QUEUE_NAMES.remove },
     ),
   ],
-  controllers: [AutomationController, AgentAccountController, FamilyOpsController],
-  providers: [AutomationService, AgentAccountService, ChildOAuthService, AdsPowerConsentService, FamilyOpsService],
+  controllers: [AutomationController, AgentAccountController, FamilyOpsController, GoogleTokenController],
+  providers: [AutomationService, AgentAccountService, ChildOAuthService, AdsPowerConsentService, FamilyOpsService, GoogleTokenService],
   exports: [AutomationService, AgentAccountService, FamilyOpsService],
 })
 export class AutomationModule {}
