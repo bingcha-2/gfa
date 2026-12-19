@@ -1,3 +1,4 @@
+import { leasingBackgroundEnabled } from "../../shared/leasing-background";
 /**
  * account-quota-snapshot-tracker.ts — 账号 5h/周额度水位时序写入器。
  *
@@ -170,6 +171,7 @@ export class AccountQuotaSnapshotTracker {
   }
 
   private scheduleNextPrune(): void {
+    if (!leasingBackgroundEnabled) return;
     if (this.destroyed || this.pruneTimer) return;
     const delayMs = msUntilNextBeijingHour(this.now(), PRUNE_AT_HOUR);
     this.pruneTimer = setTimeout(() => {

@@ -1,0 +1,4 @@
+interface:
+  display_name: "GFA 家庭组管理"
+  short_description: "本机母子号导入与单窗配对、真 Ultra 空组匹配、健康巡检、掉 Free 清退保母号、常驻窗口及下载目录中文明文导出"
+  default_prompt: "使用 $gfa-family 查看本机家庭组与母子号状态，按需执行导入、单窗配对、巡检、清退或导出明文结果。"

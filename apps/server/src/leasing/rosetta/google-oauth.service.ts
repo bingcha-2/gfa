@@ -10,6 +10,7 @@
 // constructor dependency. See the report accompanying this extraction.
 
 import * as crypto from "crypto";
+import { proxyAwareFetch } from "../lease-core/egress";
 
 import {
   resolveOAuthCredentials,
@@ -53,8 +54,9 @@ export class GoogleOAuthService {
   private googleOAuthPending: GoogleOAuthPending | null = null;
 
   constructor(
-    private readonly ctx: RosettaContext,
+    private readonly ctx: RosettaContext | undefined,
     private readonly addAccountChecked: AddAccountChecked,
+    private readonly oauthProxy?: string,
   ) {}
 
   async startGoogleOAuthLogin(options: { targetAccountId?: number } = {}) {
@@ -200,7 +202,7 @@ export class GoogleOAuthService {
       redirect_uri: pending.redirectUri,
       code_verifier: pending.codeVerifier,
     });
-    const response = await fetch(GOOGLE_OAUTH_TOKEN_ENDPOINT, {
+    const response = await proxyAwareFetch(this.oauthProxy, GOOGLE_OAUTH_TOKEN_ENDPOINT, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body,

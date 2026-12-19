@@ -12,7 +12,7 @@ import { TaskService } from "./task.service";
       { name: QUEUE_NAMES.remove },
       { name: QUEUE_NAMES.replace },
       { name: QUEUE_NAMES.sync },
-      { name: QUEUE_NAMES.health }
+      { name: QUEUE_NAMES.health },{name:QUEUE_NAMES.automation}
     )
   ],
   controllers: [TaskController],

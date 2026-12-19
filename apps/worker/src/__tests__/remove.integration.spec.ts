@@ -4,7 +4,7 @@ import {
   cleanDb,
   createMockJob,
   createTestAccount,
-  createTestTask,
+  createTestTask, createTestFamilyGroup,
   disconnectDb,
   getPrisma,
 } from "./helpers";
@@ -38,12 +38,14 @@ describe("Remove Processor Integration", () => {
       accountId: account.id,
     });
 
+    const group = await createTestFamilyGroup(account.id);
+    await db.familyMember.create({data:{familyGroupId:group.id,email:"old@example.com",role:"member"}});
     mockPool.exhausted = true;
 
     const job = createMockJob(
       {
         taskId: task.id,
-        familyGroupId: "fake-group",
+        familyGroupId: group.id,
         accountId: account.id,
         memberEmail: "old@example.com",
       },

@@ -1,5 +1,6 @@
+import { LeasingCron } from "../../../shared/leasing-background";
 import { Injectable, OnModuleDestroy, Optional } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
+import { CronExpression } from "@nestjs/schedule";
 
 import { LeaseService, type TokenUsageTracker, type AccountQuotaSnapshotRecorder, type BanEventRecorder, type RequestLogRecorder } from "../../lease-core/lease-service";
 import { FairShareTracker } from "../../token-server/fair-share-tracker";
@@ -98,7 +99,7 @@ export class RemoteAnthropicService extends LeaseService<ClaudeAccount> implemen
   }
 
   /** Periodically pull the live Claude model list from upstream (best-effort). */
-  @Cron(CronExpression.EVERY_6_HOURS)
+  @LeasingCron(CronExpression.EVERY_6_HOURS)
   async refreshModelCatalog(): Promise<void> {
     await this.refreshModels();
   }

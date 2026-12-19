@@ -3,7 +3,7 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -94,6 +94,8 @@ enum TaskStatus {
 }
 
 enum TaskType {
+  AGENT_REPLACE
+  AGENT_MIGRATE
   INVITE_MEMBER
   REMOVE_MEMBER
   REPLACE_MEMBER
@@ -126,6 +128,9 @@ model User {
 }
 
 model Account {
+  archivedAt          DateTime?
+  archiveReason       String?
+  archiveNote         String?
   id                  String        @id @default(cuid())
   name                String
   loginEmail          String        @unique
@@ -148,9 +153,10 @@ model Account {
   subscriptionStatusUpdatedAt DateTime? // timestamp when subscriptionStatus last changed
   subscriptionPlan         String?   // e.g. "Google AI Ultra 30 TB"
   lastAutoMaintenanceAt    DateTime?
-  refreshToken             String?       // OAuth refresh_token (extracted via phone-verify)
+  refreshToken             String?       // OAuth refresh_token (extracted via oauth/phone-verify)
   tokenObtainedAt          DateTime?     // when the token was obtained
   tokenStatus              String?       // "unused" | "used"
+  health                   Json?         // Google & Antigravity probeHealth result
   familyGroups             FamilyGroup[]
   tasks               Task[]
   createdAt           DateTime      @default(now())
@@ -262,7 +268,54 @@ model Order {
   @@index([createdAt])
 }
 
+model OperationBatch {
+  id         String   @id @default(cuid())
+  title      String
+  createdAt  DateTime @default(now())
+  paused     Boolean  @default(false)
+  tasks      Task[]
+}
+
+model TaskExecution {
+ id Int @id @default(autoincrement())
+ taskId String
+ task Task @relation(fields:[taskId],references:[id],onDelete:Cascade,onUpdate:NoAction)
+ attempt Int
+ workerId String?
+ status String
+ startedAt DateTime @default(now())
+ finishedAt DateTime?
+ steps TaskStep[]
+ @@unique([taskId,attempt])
+}
+model TaskStep {
+ id Int @id @default(autoincrement())
+ executionId Int
+ execution TaskExecution @relation(fields:[executionId],references:[id],onDelete:Cascade,onUpdate:NoAction)
+ stage String
+ startedAt DateTime @default(now())
+ finishedAt DateTime?
+ @@index([executionId])
+}
+
 model Task {
+ leaseId String?
+ leaseUntil DateTime?
+ replacesEmail String?
+ executions TaskExecution[]
+  stage String?
+  seatEmail String?
+  @@index([status, updatedAt])
+  @@index([familyGroupId, seatEmail])
+  @@index([createdAt, id])
+  batchId              String?
+  batch                OperationBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  cancelRequested      Boolean @default(false)
+  retryAt              DateTime?
+  attempt              Int @default(0)
+  operationKey         String? @unique
+  @@index([batchId])
+
   id                   String          @id @default(cuid())
   type                 TaskType
   orderId              String?
@@ -409,6 +462,13 @@ enum AgentAccountStatus {
 /// Separate from Account (母号). Tracks the full lifecycle:
 ///   REGISTERED → PHONE_VERIFIED → IN_GROUP → UPLOADED → REMOVED
 model AgentAccount {
+  archivedAt      DateTime?
+  archiveReason   String?
+  archiveNote     String?
+  autoCheckAt     DateTime?
+  autoCheckGroup  String?
+  autoCheckNote   String?
+  health          Json?
   id              String              @id @default(cuid())
   loginEmail      String              @unique
   loginPassword   String
@@ -434,6 +494,7 @@ model AgentAccount {
   @@index([loginEmail])
   @@index([pool])
   @@index([pool, banned])
+  @@index([autoCheckAt])
 }
 
 /// FAQ items editable from the admin console, displayed on /faq public page.

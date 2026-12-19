@@ -1,0 +1,42 @@
+FROM node:22-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openssl \
+    ca-certificates \
+    python3 \
+    make \
+    g++ \
+  && rm -rf /var/lib/apt/lists/* \
+  && npm install -g pnpm@10.27.0
+
+WORKDIR /app
+
+# Copy workspace manifests first for layer caching
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY prisma ./prisma
+COPY packages/shared/package.json ./packages/shared/package.json
+COPY apps/server/package.json ./apps/server/package.json
+COPY apps/worker/package.json ./apps/worker/package.json
+COPY apps/web/package.json ./apps/web/package.json
+
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+ENV NEXT_TELEMETRY_DISABLED=1
+
+RUN pnpm install --frozen-lockfile --ignore-scripts=false
+
+# Copy source code (worker copied last since it runs via tsx and doesn't need web rebuild)
+COPY tsconfig.base.json ./
+COPY packages/shared ./packages/shared
+COPY apps/server ./apps/server
+COPY apps/web ./apps/web
+
+# Generate Prisma client and build shared, server, and web
+ARG API_BASE_URL=http://server:3001/api
+ENV API_BASE_URL=${API_BASE_URL}
+
+RUN pnpm prisma generate \
+  && pnpm --filter @gfa/shared build \
+  && pnpm --filter @gfa/server build \
+  && pnpm --filter @gfa/web build
+
+COPY apps/worker ./apps/worker

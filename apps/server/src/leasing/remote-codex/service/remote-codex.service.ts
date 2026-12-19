@@ -1,5 +1,6 @@
+import { LeasingCron } from "../../../shared/leasing-background";
 import { Injectable, OnModuleDestroy, Optional } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
+import { CronExpression } from "@nestjs/schedule";
 
 import { LeaseService, type TokenUsageTracker, type AccountQuotaSnapshotRecorder, type BanEventRecorder, type RequestLogRecorder } from "../../lease-core/lease-service";
 import { FairShareTracker } from "../../token-server/fair-share-tracker";
@@ -110,12 +111,12 @@ export class RemoteCodexService extends LeaseService<CodexAccount> implements On
   }
 
   /** Periodically pull the live Codex model list from upstream (best-effort). */
-  @Cron(CronExpression.EVERY_6_HOURS)
+  @LeasingCron(CronExpression.EVERY_6_HOURS)
   async refreshModelCatalog(): Promise<void> {
     await this.refreshModels();
   }
 
-  @Cron(CronExpression.EVERY_10_MINUTES)
+  @LeasingCron(CronExpression.EVERY_10_MINUTES)
   async cleanupOverflowRoutes(): Promise<void> {
     await this.overflowRouter?.cleanup();
   }

@@ -1,3 +1,4 @@
+import { bindSql } from "@gfa/shared";
 /**
  * fair-share-tracker.ts — Fraction-share quota for bound cards (重构版,见 QUOTA-REDESIGN.md)。
  *
@@ -343,9 +344,9 @@ export class FairShareTracker {
     if (!this.prisma?.$transaction || !reportId) return true;
     return this.prisma.$transaction(async (tx: any) => {
       const inserted = await tx.$executeRawUnsafe(
-        `INSERT OR IGNORE INTO QuotaReportReceipt
-          (provider, reportId, accountId, bucket, revision, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        bindSql(`INSERT INTO "QuotaReportReceipt"
+          (provider, "reportId", "accountId", bucket, revision, "createdAt")
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`),
         this.providerId, reportId, accountId, bucket, BigInt(0), accounting?.at || new Date(),
       );
       if (Number(inserted) === 0) return false;

@@ -6341,3 +6341,26 @@ button[title="修改到期时间"]:hover {
   background: rgba(239, 68, 68, 0.06);
   color: #b91c1c;
 }
+
+/* Keep identity and authorization columns readable in the narrow console pane. */
+.agent-workspace, .agent-toolbar, .agent-table-wrap { min-width: 0; max-width: 100%; }
+.agent-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
+.agent-table { width: 100%; min-width: 720px; border-collapse: collapse; font-size: 13px; }
+.agent-table :is(th, td) { padding: 12px 14px; text-align: left; vertical-align: middle; }
+.agent-table th { background: var(--muted); font-weight: 600; white-space: nowrap; }
+.agent-table td { border-top: 1px solid var(--border); }
+.agent-table td:nth-child(2) { min-width: 200px; max-width: 320px; overflow-wrap: anywhere; }
+.agent-table tr:has(input:checked) { background: var(--muted); }
+.agent-table :is(th,td):last-child { text-align: right; }
+@media (max-width: 640px) {
+  .agent-tabs { flex-wrap: wrap; }
+  .agent-tab { padding-inline: 6px; white-space: nowrap; }
+}
+
+.account-pool {
+  --primary: #08786b;
+  --primary-foreground: white;
+  --accent: #e1f5ef;
+  --accent-foreground: #075e53;
+  --ring: #0d8877;
+}

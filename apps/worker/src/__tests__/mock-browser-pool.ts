@@ -6,6 +6,7 @@
  */
 
 export class MockBrowserPool {
+  async closeOwned(id:string,_worker:string,api:{closeProfile:(id:string)=>Promise<unknown>}) { await api.closeProfile(id); }
   public acquireCalls: string[] = [];
   public releaseCalls: string[] = [];
 
@@ -55,7 +56,7 @@ export class MockBrowserPool {
       throw new Error("[MockBrowserPool] No free profile available (simulated exhaustion)");
     }
     this.acquireCalls.push(this.profileId);
-    return { profileId: this.profileId, debugUrl: "ws://mock-debug-url" };
+    const opened = await _adspower.openProfile(this.profileId); return { profileId: this.profileId, debugUrl: opened.debugUrl };
   }
 
   async recordLoginFailure(_accountId: string, _ttlMs: number): Promise<void> {}

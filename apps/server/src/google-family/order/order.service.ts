@@ -145,58 +145,13 @@ export class OrderService {
     const expiresAt = new Date(assignedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
     const memberExpiresAt = expiresAt.toISOString();
 
-    await this.prisma.order.update({
-      where: { id: order.id },
-      data: {
-        familyGroupId: groupId,
-        status: "GROUP_ASSIGNED",
-        assignedAt,
-        expiresAt,
-        resultMessage: null,
-      },
+    if(!group) throw new BadRequestException("目标组不存在");
+    const payload={orderId:order.id,familyGroupId:groupId,accountId:group.accountId,userEmail:order.userEmail.trim().toLowerCase(),memberExpiresAt};
+    const task=await this.prisma.$transaction(async tx=>{
+      await tx.order.update({where:{id:order.id,status:order.status},data:{familyGroupId:groupId,status:"TASK_QUEUED",assignedAt,expiresAt,resultMessage:null}});
+      return tx.task.create({data:{type:"INVITE_MEMBER",orderId:order.id,familyGroupId:groupId,accountId:group.accountId,seatEmail:payload.userEmail,payload:JSON.stringify(payload)}});
     });
-
-    await this.prisma.familyGroup.update({
-      where: { id: groupId },
-      data: {
-        availableSlots: { decrement: 1 },
-        pendingInviteCount: { increment: 1 },
-      },
-    });
-
-    const task = await this.prisma.task.create({
-      data: {
-        type: "INVITE_MEMBER",
-        orderId: order.id,
-        familyGroupId: groupId,
-        accountId: group!.accountId,
-        payload: JSON.stringify({
-          orderId: order.id,
-          familyGroupId: groupId,
-          accountId: group!.accountId,
-          userEmail: order.userEmail,
-          memberExpiresAt,
-        }),
-      },
-    });
-
-    await this.prisma.order.update({
-      where: { id: order.id },
-      data: { status: "TASK_QUEUED" },
-    });
-
-    await this.inviteQueue.add(
-      "invite-member",
-      {
-        taskId: task.id,
-        orderId: order.id,
-        familyGroupId: groupId,
-        accountId: group!.accountId,
-        userEmail: order.userEmail,
-        memberExpiresAt,
-      },
-      { ...JOB_DEFAULTS, jobId: task.id }
-    );
+    await this.inviteQueue.add("invite-member",{...payload,taskId:task.id},{...JOB_DEFAULTS,jobId:task.id}).catch(()=>undefined);
 
     return {
       orderNo: order.orderNo,
@@ -223,44 +178,7 @@ export class OrderService {
       throw new BadRequestException("Order has no assigned family group");
     }
 
-    const group = await this.prisma.familyGroup.findUnique({
-      where: { id: order.familyGroupId }
-    });
-
-    if (!group) {
-      throw new BadRequestException("Family group not found");
-    }
-
-    const task = await this.prisma.task.create({
-      data: {
-        type: "REPLACE_MEMBER",
-        orderId: order.id,
-        familyGroupId: group.id,
-        accountId: group.accountId,
-        payload: JSON.stringify({
-          orderId: order.id,
-          familyGroupId: group.id,
-          accountId: group.accountId,
-          targetMemberEmail,
-          newUserEmail,
-          reason: "ADMIN_REPLACE"
-        })
-      }
-    });
-
-    await this.replaceQueue.add(
-      "replace-member",
-      {
-        taskId: task.id,
-        orderId: order.id,
-        familyGroupId: group.id,
-        accountId: group.accountId,
-        targetMemberEmail,
-        newUserEmail
-      },
-      { ...JOB_DEFAULTS, jobId: task.id }
-    );
-
-    return { queued: true, taskId: task.id };
+    if(order.userEmail.toLowerCase()!==targetMemberEmail) throw new BadRequestException("订单成员不匹配");
+    return this.familyGroupService.replaceMember(order.familyGroupId,targetMemberEmail,newUserEmail,undefined,order.id);
   }
 }

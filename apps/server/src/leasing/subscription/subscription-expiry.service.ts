@@ -1,3 +1,4 @@
+import { LeasingCron } from "../../shared/leasing-background";
 /**
  * subscription-expiry.service.ts — hourly cron that enacts natural expiry on
  * Subscription rows.
@@ -17,7 +18,7 @@
  *   - Guarded by an in-flight flag against overlapping cron runs.
  */
 import { Injectable, Logger } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
+import { CronExpression } from "@nestjs/schedule";
 
 import { PrismaService } from "../../shared/prisma/prisma.service";
 import { EntitlementSyncService } from "./entitlement-sync.service";
@@ -36,7 +37,7 @@ export class SubscriptionExpiryService {
   ) {}
 
   /** Hourly tick. Also callable directly (tests / manual ops). */
-  @Cron(CronExpression.EVERY_HOUR)
+  @LeasingCron(CronExpression.EVERY_HOUR)
   async expireDue(): Promise<{ expired: number; failed: number }> {
     if (this.running) {
       this.logger.debug("[subscription-expiry] skipping: previous run still in progress");

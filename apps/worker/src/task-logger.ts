@@ -1,3 +1,6 @@
+import { leaseWhere } from "./lease";
+import { safeTaskText } from "@gfa/shared";
+import { UnrecoverableError } from "bullmq";
 /**
  * Structured task logger and status updater.
  *
@@ -15,8 +18,35 @@ export class TaskLogger {
   constructor(
     private prisma: PrismaClient,
     private taskId: string,
-    private workerId: string
+    private workerId: string,
+    private token?: string,
   ) {}
+
+  async checkCancelled() {
+    const task = await this.prisma.task.findUnique({
+      where: { id: this.taskId, ...leaseWhere(this.taskId, this.token) },
+      select: { status: true, cancelRequested: true },
+    });
+    if (!task || task.status !== "RUNNING")
+      throw new UnrecoverableError("任务已停止或执行权已过期");
+    if (task.cancelRequested) {
+      await this.prisma.task.updateMany({
+        where: {
+          id: this.taskId,
+          ...leaseWhere(this.taskId, this.token),
+          status: "RUNNING",
+        },
+        data: {
+          status: "CANCELLED",
+          operationKey: null,
+          retryAt: null,
+          finishedAt: new Date(),
+          lastErrorCode: "CANCELLED",
+        },
+      });
+      throw new UnrecoverableError("任务已取消");
+    }
+  }
 
   getTaskId(): string {
     return this.taskId;
@@ -26,7 +56,16 @@ export class TaskLogger {
    * Write a log entry to the TaskLog table.
    */
   async log(level: LogLevel, message: string, extra?: unknown): Promise<void> {
-    const extraStr = extra ? JSON.stringify(extra) : undefined;
+    message = safeTaskText(message);
+    const extraStr = extra
+      ? JSON.stringify(extra, (key, value) =>
+          /password|token|secret|cookie|totp/i.test(key)
+            ? "[hidden]"
+            : typeof value === "string"
+              ? safeTaskText(value)
+              : value,
+        )
+      : undefined;
     const ts = new Date().toISOString().slice(11, 23); // HH:mm:ss.SSS
     const prefix = `[${ts}][worker:${this.workerId}][task:${this.taskId}]`;
     const consoleMsg = `${prefix} ${level}: ${message}`;
@@ -38,7 +77,6 @@ export class TaskLogger {
     } else {
       console.log(consoleMsg);
     }
-
 
     try {
       await this.prisma.taskLog.create({
@@ -60,17 +98,17 @@ export class TaskLogger {
    */
   async updateStatus(
     status: TaskStatusValue,
-    error?: { code?: string; message?: string }
+    error?: { code?: string; message?: string },
   ): Promise<void> {
-    await this.log("INFO", `Status → ${status}`);
-
     const data: Record<string, unknown> = {
       status,
       workerId: this.workerId,
     };
 
     if (status === "RUNNING") {
-      data.startedAt = new Date();
+      // The dispatcher owns startedAt, including time spent waiting for a browser.
+      data.finishedAt = null;
+      data.retryAt = null;
     }
 
     if (status !== "PENDING" && status !== "RUNNING") {
@@ -79,28 +117,42 @@ export class TaskLogger {
 
     if (error) {
       data.lastErrorCode = error.code ?? null;
-      data.lastErrorMessage = error.message ?? null;
+      data.lastErrorMessage = error.message
+        ? safeTaskText(error.message)
+        : null;
     } else if (status === "SUCCESS") {
       // Clear stale error fields from previous failed attempts
       data.lastErrorCode = null;
       data.lastErrorMessage = null;
     }
 
-    await this.prisma.task.update({
-      where: { id: this.taskId },
+    if (!["PENDING", "RUNNING", "FAILED_RETRYABLE"].includes(status)) {
+      data.operationKey = null;
+      data.retryAt = null;
+    }
+    const changed = await this.prisma.task.updateMany({
+      where: {
+        id: this.taskId,
+        ...leaseWhere(this.taskId, this.token),
+        status: "RUNNING",
+      },
       data,
     });
+    if (!changed.count) throw new UnrecoverableError("任务已取消或不存在");
 
+    await this.log("INFO", `Status → ${status}`);
     // When a task succeeds, auto-cancel older failed siblings of the same
     // type + familyGroupId so the dashboard stays clean.
     const SUCCESS_STATUSES: TaskStatusValue[] = [
-      "SUCCESS", "INVITE_SENT", "REPLACED_AND_INVITE_SENT",
+      "SUCCESS",
+      "INVITE_SENT",
+      "REPLACED_AND_INVITE_SENT",
     ];
     if (SUCCESS_STATUSES.includes(status)) {
       await this.supersedeSiblingTasks().catch((err) => {
         console.warn(
           `[task:${this.taskId}] supersedeSiblingTasks failed (non-fatal):`,
-          err instanceof Error ? err.message : String(err)
+          err instanceof Error ? err.message : String(err),
         );
       });
     }
@@ -115,13 +167,24 @@ export class TaskLogger {
     // Fetch this task's metadata to know what to match against
     const self = await this.prisma.task.findUnique({
       where: { id: this.taskId },
-      select: { type: true, familyGroupId: true, payload: true },
+      select: {
+        type: true,
+        familyGroupId: true,
+        payload: true,
+        createdAt: true,
+        source: true,
+      },
     });
 
-    if (!self?.familyGroupId) return; // nothing to supersede without a group
+    if (!self?.familyGroupId || self.source === "after-family-join") return; // nothing to supersede without a group
 
     const where: Record<string, unknown> = {
       type: self.type,
+      stage: null,
+      batchId: null,
+      createdAt: { lt: self.createdAt },
+      retryAt: null,
+      source: { not: "after-family-join" },
       familyGroupId: self.familyGroupId,
       id: { not: this.taskId },
       status: {
@@ -133,11 +196,18 @@ export class TaskLogger {
     try {
       const payload = JSON.parse(self.payload ?? "{}");
       const memberEmail =
-        payload.memberEmail || payload.targetMemberEmail || payload.userEmail;
+        payload.memberEmail ||
+        payload.targetMemberEmail ||
+        payload.userEmail ||
+        (self.type === "ACCEPT_INVITE"
+          ? payload.childEmail || payload.email
+          : undefined);
       if (memberEmail) {
-        where.payload = { contains: memberEmail };
+        where.payload = { contains: JSON.stringify(memberEmail) };
       }
-    } catch { /* ignore parse errors */ }
+    } catch {
+      /* ignore parse errors */
+    }
 
     const now = new Date();
     const obsolete = await this.prisma.task.findMany({
@@ -148,9 +218,11 @@ export class TaskLogger {
     if (obsolete.length === 0) return;
 
     await this.prisma.task.updateMany({
-      where: { id: { in: obsolete.map((t) => t.id) } },
+      where: { ...where, id: { in: obsolete.map((t) => t.id) } },
       data: {
         status: "CANCELLED",
+        operationKey: null,
+        retryAt: null,
         lastErrorCode: "SUPERSEDED",
         lastErrorMessage: `被新的成功任务取代 (${this.taskId.slice(0, 12)})`,
         finishedAt: now,
@@ -167,8 +239,12 @@ export class TaskLogger {
           id: { in: orderIds },
           status: {
             in: [
-              "CREATED", "CODE_VERIFIED", "GROUP_ASSIGNED",
-              "TASK_QUEUED", "TASK_RUNNING", "MANUAL_REVIEW",
+              "CREATED",
+              "CODE_VERIFIED",
+              "GROUP_ASSIGNED",
+              "TASK_QUEUED",
+              "TASK_RUNNING",
+              "MANUAL_REVIEW",
             ],
           },
         },
@@ -180,7 +256,7 @@ export class TaskLogger {
     }
 
     console.log(
-      `[task:${this.taskId}] Superseded ${obsolete.length} obsolete sibling task(s)`
+      `[task:${this.taskId}] Superseded ${obsolete.length} obsolete sibling task(s)`,
     );
   }
 
@@ -190,7 +266,7 @@ export class TaskLogger {
   async updateOrderStatus(
     orderId: string,
     status: string,
-    resultMessage?: string
+    resultMessage?: string,
   ): Promise<void> {
     const updatedAt = new Date();
 
@@ -199,11 +275,11 @@ export class TaskLogger {
         where: { id: orderId },
         data: {
           status: status as any,
-          resultMessage
+          resultMessage,
         },
         select: {
-          redeemCodeId: true
-        }
+          redeemCodeId: true,
+        },
       });
 
       if (
@@ -214,27 +290,24 @@ export class TaskLogger {
         await tx.redeemCode.updateMany({
           where: {
             id: order.redeemCodeId,
-            status: { not: "USED" }
+            status: { not: "USED" },
           },
           data: {
             status: "USED",
-            usedAt: updatedAt
-          }
+            usedAt: updatedAt,
+          },
         });
-      } else if (
-        order.redeemCodeId &&
-        status === "FAILED"
-      ) {
+      } else if (order.redeemCodeId && status === "FAILED") {
         // Failure: roll RESERVED code back to UNUSED so the customer can reuse it
         await tx.redeemCode.updateMany({
           where: {
             id: order.redeemCodeId,
-            status: "RESERVED"
+            status: "RESERVED",
           },
           data: {
             status: "UNUSED",
-            usedAt: null
-          }
+            usedAt: null,
+          },
         });
       }
     });
@@ -244,8 +317,11 @@ export class TaskLogger {
    * Record a screenshot path on the task.
    */
   async recordScreenshot(
-    field: "beforeScreenshotPath" | "afterScreenshotPath" | "errorScreenshotPath",
-    path: string | null
+    field:
+      | "beforeScreenshotPath"
+      | "afterScreenshotPath"
+      | "errorScreenshotPath",
+    path: string | null,
   ): Promise<void> {
     if (!path) return;
     await this.prisma.task.update({

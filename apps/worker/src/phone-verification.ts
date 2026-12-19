@@ -14,6 +14,7 @@
 
 import type { Page } from "playwright";
 import type { TaskLogger } from "./task-logger";
+import { proxyAwareFetch } from "./egress";
 import type { PhoneInfo } from "@gfa/shared";
 import { captureStepScreenshot } from "./screenshot-capture";
 
@@ -802,7 +803,7 @@ async function pollSmsCode(smsUrl: string, logger: TaskLogger): Promise<string |
 
   while (Date.now() < deadline) {
     try {
-      const resp = await fetch(smsUrl, { signal: AbortSignal.timeout(10000) });
+      const resp = await proxyAwareFetch(undefined, smsUrl, { signal: AbortSignal.timeout(10000) });
       const text = await resp.text();
 
       let message = "";

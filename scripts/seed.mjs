@@ -4,25 +4,13 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
-const defaultDatabaseUrl = "file:./dev.db";
+if (!process.env.DATABASE_URL && process.loadEnvFile) {
+  try { process.loadEnvFile(".env"); } catch (e) { if (e.code !== "ENOENT") throw e; }
+}
+const defaultDatabaseUrl = "postgresql://gfa@127.0.0.1:5432/gfa_dev";
 
 if (!process.env.DATABASE_URL) {
   process.env.DATABASE_URL = defaultDatabaseUrl;
-}
-
-function resolveDatabaseUrl(rawUrl) {
-  if (!rawUrl.startsWith("file:")) {
-    return rawUrl;
-  }
-
-  const rawPath = rawUrl.slice("file:".length);
-
-  if (!rawPath || /^[A-Za-z]:/.test(rawPath) || rawPath.startsWith("/")) {
-    return rawUrl;
-  }
-
-  const absolutePath = resolve(rootDir, "prisma", rawPath).replace(/\\/g, "/");
-  return `file:${absolutePath}`;
 }
 
 const run = (args) => {
@@ -42,7 +30,7 @@ async function seed() {
   // Dynamic import after ensuring prisma client is generated
   const { PrismaClient } = await import("@prisma/client");
   const prisma = new PrismaClient({
-    datasourceUrl: resolveDatabaseUrl(process.env.DATABASE_URL ?? defaultDatabaseUrl)
+    datasourceUrl: process.env.DATABASE_URL
   });
 
   try {

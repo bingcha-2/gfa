@@ -2,7 +2,7 @@
  * customer-test-db.ts — real-Prisma test helpers for the customer account
  * system (Customer / Device / Subscription / PlanOrder / Notification).
  *
- * DATABASE_URL is set by vitest.config.ts → env (points at prisma/test.db).
+ * DATABASE_URL is set by vitest.config.ts → env (isolated PostgreSQL gfa_test).
  * Never hardcode a fallback path here — fail fast if the env is missing.
  */
 import { PrismaClient } from "@prisma/client";
@@ -28,7 +28,7 @@ export function getCustomerPrisma(): PrismaClient {
   return prisma;
 }
 
-/** Push the Prisma schema into the test db if its tables are missing. */
+/** Deploy the migration chain into the test db if its tables are missing. */
 export async function ensureCustomerSchema(): Promise<void> {
   if (schemaEnsured) return;
   // Always reconcile the reusable test database. Checking only that one table
@@ -36,7 +36,7 @@ export async function ensureCustomerSchema(): Promise<void> {
   // misleading runtime failures unrelated to the code under test.
   const prismaCli = resolve(repoRoot, "node_modules/prisma/build/index.js");
   const schemaPath = resolve(repoRoot, "prisma/schema.prisma");
-  execSync(`node "${prismaCli}" db push --skip-generate --schema "${schemaPath}"`, {
+  execSync(`node "${prismaCli}" migrate deploy --schema "${schemaPath}"`, {
     env: { ...process.env, DATABASE_URL: databaseUrl },
     stdio: "ignore",
   });

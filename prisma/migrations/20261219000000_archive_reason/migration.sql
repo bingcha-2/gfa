@@ -1,0 +1,4 @@
+ALTER TABLE "Account" ADD COLUMN IF NOT EXISTS "archiveReason" TEXT;
+ALTER TABLE "Account" ADD COLUMN IF NOT EXISTS "archiveNote" TEXT;
+ALTER TABLE "AgentAccount" ADD COLUMN IF NOT EXISTS "archiveReason" TEXT;
+ALTER TABLE "AgentAccount" ADD COLUMN IF NOT EXISTS "archiveNote" TEXT;

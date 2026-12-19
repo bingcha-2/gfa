@@ -55,24 +55,7 @@ export async function ensureFamilyGroup(
   // NOTE: do NOT use generic class selectors like `a.umngff` — they match member cards too
   const getStartedBtn = page.locator('a[href*="family/create"]').first();
   if ((await getStartedBtn.count()) > 0) {
-    await logger.log("INFO", "[ensure-family-group] No family group found — starting creation wizard");
-    await getStartedBtn.click();
-    await page.waitForTimeout(4000);
-    await page.waitForLoadState("domcontentloaded").catch(() => {});
-    await walkCreationWizard(page, logger);
-
-    // Verify creation succeeded
-    await page.goto(FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
-    await page.waitForTimeout(4000);
-
-    const inviteLinkAfter = page.locator('a[href*="invitemembers"]');
-    if ((await inviteLinkAfter.count()) === 0) {
-      throw new Error(
-        "[ensure-family-group] Family group creation may have failed — invite link not found after creation"
-      );
-    }
-
-    await logger.log("INFO", "[ensure-family-group] Family group created successfully");
+    await createGoogleFamily(page, logger);
     await ensureGoogleOneSharing(page, logger);
     return findOrCreateDbRecord(prisma, account, logger);
   }
@@ -82,6 +65,20 @@ export async function ensureFamilyGroup(
   throw new Error(
     `[ensure-family-group] Cannot determine family group state. URL: ${page.url()}, snippet: ${pageText}`
   );
+}
+
+export async function createGoogleFamily(page: Page, logger: TaskLogger) {
+  await logger.log("INFO", "[ensure-family-group] No family group found — starting creation wizard");
+  await page.locator('a[href*="family/create"]').first().click();
+  await page.waitForTimeout(4000);
+  await page.waitForLoadState("domcontentloaded").catch(() => {});
+  await walkCreationWizard(page, logger);
+
+  // Verify creation succeeded
+  await page.goto(FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  const inviteLinkAfter = page.locator('a[href*="invitemembers"]');
+  await inviteLinkAfter.first().waitFor({ state: "visible", timeout: 20000 });
+  await logger.log("INFO", "[ensure-family-group] Family group created successfully");
 }
 
 /**
@@ -168,10 +165,11 @@ async function walkCreationWizard(page: Page, logger: TaskLogger): Promise<void>
 /**
  * Look up or create the FamilyGroup DB record for this account.
  */
-async function findOrCreateDbRecord(
+export async function findOrCreateDbRecord(
   prisma: PrismaClient,
   account: { id: string; loginEmail: string },
-  logger: TaskLogger
+  logger: TaskLogger,
+  initialSlots = 5
 ): Promise<{ familyGroupId: string }> {
   const existing = await prisma.familyGroup.findFirst({
     where: { accountId: account.id },
@@ -188,11 +186,12 @@ async function findOrCreateDbRecord(
     const groupName = account.loginEmail.split("@")[0];
     const newGroup = await prisma.familyGroup.create({
       data: {
+        status: "MANUAL_ONLY",
         accountId: account.id,
         groupName,
         maxMembers: 5,
         memberCount: 0,
-        availableSlots: 5,
+        availableSlots: initialSlots,
       },
     });
     await logger.log("INFO", `[ensure-family-group] Created new DB record: ${newGroup.id}`);

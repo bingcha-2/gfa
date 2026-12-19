@@ -102,3 +102,5 @@ apps/app/bcai-wails
 # Codex/local scratch and copied Wails build trees
 .codex_tmp/
 apps/bcai-wails/
+
+!apps/worker/vitest.config.ts

@@ -1,3 +1,4 @@
+import { leasingBackgroundEnabled } from "../../shared/leasing-background";
 /**
  * request-log-tracker.ts — per-request 热表写入器(codex / anthropic)。
  *
@@ -211,6 +212,7 @@ export class RequestLogTracker {
   }
 
   private scheduleNextPrune(): void {
+    if (!leasingBackgroundEnabled) return;
     if (this.destroyed || this.pruneTimer) return;
     const delayMs = msUntilNextBeijingHour(this.now(), PRUNE_AT_HOUR);
 

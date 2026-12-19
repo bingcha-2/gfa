@@ -13,8 +13,9 @@ import {
 const SECTION_LABELS: Record<string, string> = {
   "": "总览",
   "daily-stats": "数据汇总",
-  accounts: "母号池",
-  groups: "家庭组",
+  accounts: "母号管理",
+  "agent-service": "子号管理",
+  groups: "母号与家庭组",
   orders: "订单",
   tasks: "任务",
   codes: "卡密",

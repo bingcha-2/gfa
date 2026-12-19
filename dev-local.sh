@@ -263,7 +263,8 @@ start_server() {
   echo ""
 
   # 确保环境变量全部指向本地
-  export DATABASE_URL="${DATABASE_URL:-file:./dev.db}"
+  # scripts/dev.mjs reads the root .env unless the shell supplies a connection.
+  if [[ -n "${DATABASE_URL:-}" ]]; then export DATABASE_URL; fi
   export REDIS_URL="${REDIS_URL:-redis://localhost:6379}"
   export API_PORT="${API_PORT:-3001}"
   export WEB_PORT="${WEB_PORT:-3000}"

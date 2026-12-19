@@ -117,7 +117,7 @@ export async function processBulk2FA(
 
         try {
           // Acquire profile + open AdsPower browser (locks using the email as accountId)
-          const acquired = await pool.acquireAndOpen(workerId, item.email, adspower);
+          const acquired = await pool.acquireAndOpen(workerId, item.email, adspower, { proxyEmail: item.email });
           profileId = acquired.profileId;
           stopHeartbeat = pool.startHeartbeat(profileId, item.email, workerId);
           
@@ -188,7 +188,7 @@ export async function processBulk2FA(
           stopHeartbeat?.();
           await browser.disconnect().catch(() => {});
           if (profileId) {
-            await adspower.closeProfile(profileId).catch(() => {});
+            await pool.closeOwned(profileId,workerId,adspower).catch(() => {});
             await pool.release(profileId, workerId).catch(() => {});
           }
           await pool.releaseAccount(item.email, workerId).catch(() => {});

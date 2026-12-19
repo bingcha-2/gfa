@@ -1,3 +1,4 @@
+import { MotherProfiles } from "./mother-profiles";
 /**
  * Worker entry point.
  *
@@ -23,10 +24,12 @@ import {
   HealthCheckAccountPayload,
   AutomationPayload,
   Change2FAPayload,
-  QUEUE_NAMES,
+  QUEUE_NAMES, safeTaskText,
 } from "@gfa/shared";
 
+import {ProfileJournal} from "./profile-journal";
 import { AdsPowerClient } from "./adspower-client";
+import { dispatcher } from "./dispatch";
 import { BrowserPool } from "./browser-pool";
 import { processInvite } from "./processors/invite.processor";
 import { processRemove } from "./processors/remove.processor";
@@ -34,7 +37,7 @@ import { processReplace } from "./processors/replace.processor";
 import { processSync } from "./processors/sync.processor";
 import { processHealth } from "./processors/health.processor";
 import { processAutomation } from "./processors/automation.processor";
-import { processAgentReplace, processAgentMigrate, processRosettaFamilyJoin } from "./processors/agent-pool.processor";
+import { processMemberFlow, processRosettaFamilyJoin } from "./processors/agent-pool.processor";
 import { processChange2FA } from "./processors/change-2fa.processor";
 import { processBulk2FA } from "./processors/bulk-2fa.processor";
 
@@ -47,7 +50,7 @@ const hostname = (() => { try { return require("os").hostname(); } catch { retur
 const workerId = process.env.WORKER_NAME ?? `gfa-worker-${hostname}`;
 const adspowerHost =
   process.env.ADSPOWER_HOST ?? "http://localhost:50325";
-const adspowerApiKey = process.env.ADSPOWER_API_KEY || "72b3bff4dfd7dafca46046dd4c5c1992008379d6ce494bed";
+const adspowerApiKey = process.env.ADSPOWER_API_KEY || "";
 
 // ---- Infrastructure ----
 
@@ -55,11 +58,15 @@ const redis = new Redis(redisUrl);
 const prisma = new PrismaClient();
 const adspower = new AdsPowerClient({
   baseUrl: adspowerHost,
+  journal:new ProfileJournal(redis),
+  mothers: new MotherProfiles(redis, prisma),
+  profileLimit:parsePositiveIntEnv("ADSPOWER_PROFILE_LIMIT",0),
+  temporaryProfiles: process.env.ADSPOWER_TEMPORARY_PROFILES === "1",
+  headless: process.env.ADSPOWER_HEADLESS === "1",
+  autoLaunchMac: process.env.ADSPOWER_AUTO_LAUNCH === "1",
   apiKey: adspowerApiKey || undefined,
 });
-const pool = new BrowserPool(redis);
-
-const deps = { prisma, adspower, pool, workerId };
+const poolSize = new BrowserPool(redis).poolSize;
 
 // BullMQ needs explicit connection options (not the ioredis instance).
 // Parse the URL to extract host/port/password/db for BullMQ's own connections.
@@ -78,8 +85,17 @@ const connection = parseRedisUrl(redisUrl);
 // Create a Queue instance for invite — needed by transfer batch callback
 // to enqueue Phase 2 invite tasks from within the remove processor.
 const inviteQueueRef = new Queue(QUEUE_NAMES.invite, { connection });
+const removeQueueRef = new Queue(QUEUE_NAMES.remove, { connection });
 const syncQueueRef = new Queue(QUEUE_NAMES.sync, { connection });
-const depsWithInviteQueue = { ...deps, inviteQueue: inviteQueueRef, syncQueue: syncQueueRef };
+const automationQueueRef = new Queue(QUEUE_NAMES.automation, { connection });
+// Each execution (including a retry of the same job) needs a fresh lock owner.
+function attemptDeps() {
+  return {
+    prisma, adspower, workerId, pool: new BrowserPool(redis),
+    inviteQueue: inviteQueueRef, removeQueue: removeQueueRef, syncQueue: syncQueueRef,
+    automationQueue: automationQueueRef,
+  };
+}
 
 // ---- Workers ----
 
@@ -94,21 +110,48 @@ function parsePositiveIntEnv(name: string, fallback: number): number {
 }
 
 const WORKER_CONCURRENCY = Math.min(
-  pool.poolSize,
-  parsePositiveIntEnv("WORKER_CONCURRENCY", pool.poolSize)
+  poolSize,
+  parsePositiveIntEnv("WORKER_CONCURRENCY", poolSize)
 );
 const AUTOMATION_CONCURRENCY = Math.min(
   WORKER_CONCURRENCY,
   parsePositiveIntEnv("AUTOMATION_CONCURRENCY", Math.min(3, WORKER_CONCURRENCY))
 );
 console.log(
-  `[${workerId}] Pool size: ${pool.poolSize}, worker concurrency: ${WORKER_CONCURRENCY}, ` +
+  `[${workerId}] Pool size: ${poolSize}, worker concurrency: ${WORKER_CONCURRENCY}, ` +
     `automation concurrency: ${AUTOMATION_CONCURRENCY}`
 );
 
+let starting=true,refreshing=false;
+function capacity(){
+ const inventory=adspower.capacity();
+ return starting?0:inventory?Math.min(WORKER_CONCURRENCY,inventory.available+inventory.running):WORKER_CONCURRENCY;
+}
+const dispatch = dispatcher(prisma, capacity, workerId, async () => !!await redis.exists("gfa:proxy:hold"), 60000, redis);
+const reportPool=new BrowserPool(redis);
+async function report(){
+ const inventory=adspower.capacity();
+ const slots=await reportPool.slots();
+ const free=Math.min(slots.filter(s=>s.ttl===-2).length,inventory?.available??poolSize);
+ await redis.set("gfa:worker:live:"+workerId,JSON.stringify({workerId,capacity:capacity(),poolSize,free,slots,inventory,at:new Date()}),"EX",45);
+}
+async function maintain(){
+  if(refreshing)return;
+  refreshing=true;
+  try{
+    await adspower.recoverSessions().catch(()=>console.warn("临时环境回收未完成，下轮重试"));
+    await adspower.refreshCapacity().catch(()=>console.warn("无法读取 AdsPower 名额，创建前重新检查"));
+  }finally{starting=false;refreshing=false;}
+  await report();
+}
+void maintain().catch(()=>{});
+const sweepTimer=setInterval(()=>void maintain().catch(()=>{}),60000);
+const reportTimer=setInterval(()=>void report().catch(()=>{}),15000);
+sweepTimer.unref();reportTimer.unref();
+
 const inviteWorker = new Worker<InviteMemberPayload>(
   QUEUE_NAMES.invite,
-  (job) => processInvite(job, depsWithInviteQueue),
+  (job) => dispatch(job, () => processInvite(job, attemptDeps())),
   {
     connection,
     concurrency: WORKER_CONCURRENCY,
@@ -119,7 +162,7 @@ const inviteWorker = new Worker<InviteMemberPayload>(
 
 const removeWorker = new Worker<RemoveMemberPayload & { taskId: string }>(
   QUEUE_NAMES.remove,
-  (job) => processRemove(job, depsWithInviteQueue),
+  (job) => dispatch(job, () => processRemove(job, attemptDeps())),
   {
     connection,
     concurrency: WORKER_CONCURRENCY,
@@ -130,7 +173,7 @@ const removeWorker = new Worker<RemoveMemberPayload & { taskId: string }>(
 
 const replaceWorker = new Worker<ReplaceMemberPayload>(
   QUEUE_NAMES.replace,
-  (job) => processReplace(job, depsWithInviteQueue),
+  (job) => dispatch(job, () => (job.data as any).action==="admin-replace"?processMemberFlow(job,attemptDeps()):processReplace(job, attemptDeps())),
   {
     connection,
     concurrency: WORKER_CONCURRENCY,
@@ -141,7 +184,7 @@ const replaceWorker = new Worker<ReplaceMemberPayload>(
 
 const syncWorker = new Worker<SyncFamilyGroupPayload>(
   QUEUE_NAMES.sync,
-  (job) => processSync(job, deps),
+  (job) => dispatch(job, () => processSync(job, attemptDeps())),
   {
     connection,
     concurrency: WORKER_CONCURRENCY,
@@ -152,7 +195,7 @@ const syncWorker = new Worker<SyncFamilyGroupPayload>(
 
 const healthWorker = new Worker<HealthCheckAccountPayload>(
   QUEUE_NAMES.health,
-  (job) => processHealth(job, deps),
+  (job) => dispatch(job, () => processHealth(job, attemptDeps())),
   {
     connection,
     concurrency: WORKER_CONCURRENCY,
@@ -163,14 +206,13 @@ const healthWorker = new Worker<HealthCheckAccountPayload>(
 
 const automationWorker = new Worker<AutomationPayload>(
   QUEUE_NAMES.automation,
-  (job) => {
+  (job) => dispatch(job, async () => {
     // Route agent-pool compound tasks to their dedicated processors
     const action = (job.data as any)?.action;
-    if (action === "agent-replace") return processAgentReplace(job as any, deps);
-    if (action === "agent-migrate") return processAgentMigrate(job as any, deps);
-    if (action === "family-join") return processRosettaFamilyJoin(job as any, deps);
-    return processAutomation(job, deps);
-  },
+    if(action==="agent-replace"||action==="agent-migrate"||(action==="family-join" && !(job.data as any).credentials))return processMemberFlow(job,attemptDeps());
+    if (action === "family-join") return processRosettaFamilyJoin(job as any, attemptDeps());
+    return processAutomation(job, attemptDeps());
+  }),
   {
     connection,
     concurrency: AUTOMATION_CONCURRENCY,
@@ -181,7 +223,7 @@ const automationWorker = new Worker<AutomationPayload>(
 
 const change2faWorker = new Worker<Change2FAPayload>(
   QUEUE_NAMES.change2fa,
-  (job) => processChange2FA(job, deps),
+  (job) => dispatch(job, () => processChange2FA(job, attemptDeps())),
   {
     connection,
     concurrency: WORKER_CONCURRENCY,
@@ -192,7 +234,7 @@ const change2faWorker = new Worker<Change2FAPayload>(
 
 const bulk2faWorker = new Worker<{ jobId: string }>(
   QUEUE_NAMES.bulk2fa,
-  (job) => processBulk2FA(job, deps),
+  (job) => dispatch(job, () => processBulk2FA(job, attemptDeps())),
   {
     connection,
     concurrency: 2,
@@ -212,54 +254,8 @@ const workers = [
   bulk2faWorker
 ];
 
-// ---- Startup: clean up orphaned RUNNING tasks from previous crash ----
-// If the worker crashed mid-task, the DB task stays in RUNNING forever.
-// On restart, reset any RUNNING tasks to FAILED_RETRYABLE so they can be retried.
-async function cleanupStalledTasks(): Promise<void> {
-  const rosettaResult = await prisma.task.updateMany({
-    where: {
-      status: { in: ["RUNNING", "PENDING"] },
-      OR: [
-        { source: "rosetta-account-repair" },
-        { payload: { contains: '"source":"rosetta-account-repair"' } },
-      ],
-    },
-    data: {
-      status: "FAILED_FINAL",
-      lastErrorCode: "WORKER_RESTART",
-      lastErrorMessage: `Worker ${workerId} restarted during Rosetta account repair - task will not be retried`,
-    },
-  });
-  const result = await prisma.task.updateMany({
-    where: {
-      status: { in: ["RUNNING", "PENDING"] },
-      NOT: {
-        OR: [
-          { source: "rosetta-account-repair" },
-          { payload: { contains: '"source":"rosetta-account-repair"' } },
-        ],
-      },
-    },
-    data: {
-      status: "FAILED_RETRYABLE",
-      lastErrorCode: "WORKER_RESTART",
-      lastErrorMessage: `Worker ${workerId} restarted — task may have been in progress`,
-    },
-  });
-  if (rosettaResult.count > 0) {
-    console.log(`[${workerId}] Cleaned up ${rosettaResult.count} Rosetta repair RUNNING/PENDING task(s) -> FAILED_FINAL`);
-  }
-  if (result.count > 0) {
-    console.log(`[${workerId}] Cleaned up ${result.count} orphaned RUNNING/PENDING task(s) → FAILED_RETRYABLE`);
-  }
-}
-
-// Run cleanup before accepting jobs, then recover stuck transfer batches
-cleanupStalledTasks()
-  .then(() => recoverStuckTransferBatches())
-  .catch((err) =>
-    console.error(`[${workerId}] Failed to cleanup stalled tasks:`, err)
-  );
+// BullMQ recovers expired leases. Never relabel pending jobs or jobs owned by peers.
+recoverStuckTransferBatches().catch(err => console.error("Transfer recovery failed",err));
 
 /**
  * After worker restart, transfer batches may be stuck (all tasks terminal but
@@ -270,7 +266,7 @@ async function recoverStuckTransferBatches(): Promise<void> {
   const { checkTransferBatchProgress } = await import("./check-transfer-progress");
 
   const stuckBatches = await prisma.transferBatch.findMany({
-    where: { phase: { in: ["REMOVING", "INVITING"] } },
+    where: { phase: { in: ["REMOVING", "INVITING"] },tasks:{none:{type:"AGENT_MIGRATE"}} },
     include: {
       tasks: { select: { id: true, status: true }, take: 1 },
     },
@@ -288,14 +284,6 @@ async function recoverStuckTransferBatches(): Promise<void> {
   }
 }
 
-// Also force-release any Redis profile locks AND account locks this worker left behind on crash
-Promise.all([
-  pool.releaseAllByWorker(workerId),
-  pool.releaseAllAccountsByWorker(workerId),
-]).catch((err: Error) =>
-  console.error(`[${workerId}] Failed to release pool/account locks on startup:`, err.message)
-);
-
 // ---- Event Logging ----
 
 for (const worker of workers) {
@@ -308,65 +296,13 @@ for (const worker of workers) {
     // no secondary cleanup needed here.
     console.error(
       `[${workerId}] ✗ ${worker.name} failed job=${job?.id}`,
-      error.message
+      safeTaskText(error.message)
     );
   });
 
-  // BullMQ stalled event: job was active but worker stopped renewing the lock.
-  // The DB task is still RUNNING — update it so the admin console shows correct state.
-  // Also force-release any Redis pool locks held by this worker instance.
+  // A stall notification may arrive after another attempt has already started.
   worker.on("stalled", (jobId: string) => {
-    console.warn(`[${workerId}] ⚠ stalled job=${jobId} on ${worker.name} — releasing pool locks & updating DB`);
-
-    // Force-release pool locks AND account locks so the next job doesn't have to wait
-    Promise.all([
-      pool.releaseAllByWorker(workerId),
-      pool.releaseAllAccountsByWorker(workerId),
-    ]).catch((err: Error) =>
-      console.error(`[${workerId}] Failed to release locks on stall:`, err.message)
-    );
-
-    // Extract taskId from the BullMQ jobId (format: "automation-<taskId>")
-    // Only update THIS specific task, not all RUNNING tasks.
-    // Rosetta account repair is manual by design: never mark it retryable,
-    // otherwise BullMQ can re-open the browser after the user closes it.
-    const taskId = jobId.replace(/^automation-/, "");
-    prisma.task.updateMany({
-      where: {
-        id: taskId,
-        status: { in: ["RUNNING", "PENDING"] },
-        OR: [
-          { source: "rosetta-account-repair" },
-          { payload: { contains: '"source":"rosetta-account-repair"' } },
-        ],
-      },
-      data: {
-        status: "FAILED_FINAL",
-        lastErrorCode: "STALLED",
-        lastErrorMessage: `BullMQ job ${jobId} stalled during Rosetta account repair - task will not be retried`,
-      },
-    }).catch((err: Error) =>
-      console.error(`[${workerId}] Failed to update stalled Rosetta repair task in DB:`, err.message)
-    );
-    prisma.task.updateMany({
-      where: {
-        id: taskId,
-        status: { in: ["RUNNING", "PENDING"] },
-        NOT: {
-          OR: [
-            { source: "rosetta-account-repair" },
-            { payload: { contains: '"source":"rosetta-account-repair"' } },
-          ],
-        },
-      },
-      data: {
-        status: "FAILED_RETRYABLE",
-        lastErrorCode: "STALLED",
-        lastErrorMessage: `BullMQ job ${jobId} stalled — worker lock expired (worker may have been overloaded or crashed)`,
-      },
-    }).catch((err: Error) =>
-      console.error(`[${workerId}] Failed to update stalled task in DB:`, err.message)
-    );
+    console.warn(`[${workerId}] stalled job=${jobId} on ${worker.name}, awaiting BullMQ recovery`);
   });
 
   worker.on("error", (error: Error) => {
@@ -381,10 +317,13 @@ console.log(
 
 // ---- Graceful Shutdown ----
 
+let stopping=false;
 const shutdown = async (signal: string) => {
+  if(stopping)return;stopping=true;clearInterval(sweepTimer);clearInterval(reportTimer);
   console.log(`[${workerId}] Received ${signal}, shutting down...`);
 
   await Promise.allSettled(workers.map((w) => w.close()));
+  await redis.del("gfa:worker:live:"+workerId).catch(()=>{});
   await prisma.$disconnect();
   redis.disconnect();
 

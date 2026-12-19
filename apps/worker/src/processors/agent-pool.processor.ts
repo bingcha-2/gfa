@@ -1,3 +1,6 @@
+import { loginMother } from "../mother-login";
+import { safeTaskText } from "@gfa/shared";
+import { runWithProxySession } from "../egress";
 /**
  * Agent Pool Processor — handles agent-replace and agent-migrate compound tasks.
  *
@@ -15,21 +18,34 @@
  */
 
 import { Job } from "bullmq";
+import { scheduleJoinSync } from "../family-join-sync";
 import { PrismaClient } from "@prisma/client";
-import { QUEUE_NAMES, JOB_DEFAULTS } from "@gfa/shared";
+import { runFamilyFlow } from "../family-flow";
+import { removeMemberOnPage } from "./remove.processor";
 
 import { AdsPowerClient } from "../adspower-client";
 import { BrowserPool } from "../browser-pool";
 import { WorkerBrowser } from "../browser-context";
 import { TaskLogger } from "../task-logger";
 import { gmailLogin, type LoginCredentials } from "../gmail-login";
-import { handleAcceptInvite } from "./automation.processor";
+import {
+  hasSmsUnlockCodes,
+  isSmsUnlockEligible,
+  unlockWithSmsService,
+} from "../sms-unlock";
+import { postTaskSync } from "../post-task-sync";
+import { dissolveEmptyFamily, FamilyReview, sameAccount } from "../empty-family";
+import { acceptVerified, verifyFamilyInvitation } from "../family-invitation";
+import { handleReAuthLoop } from "../handle-reauth";
+import { activateMember } from "../activate-member";
+import { leaseWhere } from "../lease";
 import { executeInviteOnPage } from "./invite.processor";
+import { captureInlineOAuthToken } from "./automation.processor";
 
 const GOOGLE_FAMILY_URL = "https://myaccount.google.com/family/details?hl=en";
-const FAMILY_INVITE_URL = "https://myaccount.google.com/family/addmember?hl=en";
 
 export interface AgentPoolProcessorDeps {
+  syncQueue?: import("bullmq").Queue;
   prisma: PrismaClient;
   adspower: AdsPowerClient;
   pool: BrowserPool;
@@ -48,55 +64,164 @@ async function loginAndGetPage(
   credentials: { email: string; password: string; totpSecret?: string },
   deps: AgentPoolProcessorDeps,
   logger: TaskLogger,
-  label: string
+  label: string,
+  opts?: { disableSmsUnlock?: boolean },
 ): Promise<{
   page: import("playwright").Page;
   browser: WorkerBrowser;
   profileId: string;
   stopHeartbeat: () => void;
 }> {
+  return runWithProxySession({ email: credentials.email }, async () => {
   const { adspower, pool, workerId } = deps;
   const browser = new WorkerBrowser();
 
-  const accountLockKey = `email:${credentials.email.toLowerCase()}`;
-  const acquired = await pool.acquireAndOpen(workerId, accountLockKey, adspower);
-  const stopHeartbeat = pool.startHeartbeat(acquired.profileId, accountLockKey, workerId);
+  const owner = await deps.prisma.account.findFirst({
+    where: { loginEmail: credentials.email.toLowerCase() },
+    select: { id: true },
+  });
+  const accountLockKey =
+    owner?.id ?? `email:${credentials.email.toLowerCase()}`;
+  const acquired = await pool.acquireAndOpen(
+    workerId,
+    accountLockKey,
+    adspower,
+    owner && label === "family-join-mother"
+      ? { motherEmail: credentials.email, proxyEmail: credentials.email }
+      : { proxyEmail: credentials.email },
+  );
+  const stopHeartbeat = pool.startHeartbeat(
+    acquired.profileId,
+    accountLockKey,
+    workerId,
+  );
 
-  await logger.log("INFO", `[${label}] Acquired profile ${acquired.profileId} for ${credentials.email}`);
-  const page = await browser.connect(acquired.debugUrl);
+  try {
+    await logger.log(
+      "INFO",
+      `[${label}] Acquired profile ${acquired.profileId} for ${credentials.email}`,
+      { profileId: acquired.profileId, retained: Boolean(acquired.retained) },
+    );
+    const page = await browser.connect(acquired.debugUrl, acquired.retained);
 
-  const loginCreds: LoginCredentials = {
-    loginEmail: credentials.email,
-    loginPassword: credentials.password,
-    totpSecret: credentials.totpSecret,
-  };
+    const loginCreds: LoginCredentials = {
+      loginEmail: credentials.email,
+      loginPassword: credentials.password,
+      totpSecret: credentials.totpSecret,
+    };
 
-  await logger.log("INFO", `[${label}] Logging in as ${credentials.email}...`);
-  const loginResult = await gmailLogin(page, loginCreds, logger);
-  if (!loginResult.success) {
-    throw new Error(`[${label}] Login failed for ${credentials.email}: ${loginResult.reason} — ${loginResult.detail}`);
+    await logger.log(
+      "INFO",
+      `[${label}] Logging in as ${credentials.email}...`,
+    );
+    const canAutoSmsUnlock =
+      !opts?.disableSmsUnlock &&
+      !acquired.retained &&
+      hasSmsUnlockCodes() &&
+      Boolean(loginCreds.loginPassword);
+    let loginResult = acquired.retained
+      ? await loginMother(page, loginCreds, logger)
+      : await gmailLogin(page, loginCreds, logger, canAutoSmsUnlock ? { skipPhoneChallengeManualWait: true } : {});
+    if (
+      !loginResult.success &&
+      canAutoSmsUnlock &&
+      isSmsUnlockEligible(loginResult)
+    ) {
+      await logger.log(
+        "INFO",
+        `[${label}] Login hit ${loginResult.reason}; attempting automatic SMS/QR unlock`,
+      );
+      const unlockResult = await unlockWithSmsService(loginCreds, logger, { page });
+      if (unlockResult.resolved) {
+        await logger.log(
+          "INFO",
+          `[${label}] Retrying login for ${credentials.email} after SMS unlock`,
+        );
+        loginResult = await gmailLogin(page, loginCreds, logger, { skipPhoneChallengeManualWait: true });
+      }
+    }
+    if (!loginResult.success) {
+      throw new Error(
+        `[${label}] Login failed for ${credentials.email}: ${loginResult.reason} — ${loginResult.detail}`,
+      );
+    }
+    await logger.log(
+      "INFO",
+      `[${label}] Login successful for ${credentials.email}`,
+    );
+
+    return { page, browser, profileId: acquired.profileId, stopHeartbeat };
+  } catch (err) {
+    await releaseSession(
+      deps,
+      browser,
+      acquired.profileId,
+      stopHeartbeat,
+      credentials.email,
+    );
+    throw err;
   }
-  await logger.log("INFO", `[${label}] Login successful for ${credentials.email}`);
-
-  return { page, browser, profileId: acquired.profileId, stopHeartbeat };
+  });
 }
 
 type RosettaFamilyJoinPayload = {
   taskId?: string;
   action: "family-join";
-  credentials: { email: string; password: string; recoveryEmail?: string; totpSecret?: string };
-  childCredentials?: { email: string; password: string; recoveryEmail?: string; totpSecret?: string };
+  disableSmsUnlock?: boolean;
+  skipRtCapture?: boolean;
+  familyTarget?: {
+    accountId: string;
+    familyGroupId: string;
+    childId: string;
+  };
+  credentials: {
+    email: string;
+    password: string;
+    recoveryEmail?: string;
+    totpSecret?: string;
+  };
+  childCredentials?: {
+    email: string;
+    password: string;
+    recoveryEmail?: string;
+    totpSecret?: string;
+  };
 };
 
 export async function processRosettaFamilyJoin(
   job: Job<RosettaFamilyJoinPayload>,
-  deps: AgentPoolProcessorDeps
+  deps: AgentPoolProcessorDeps,
 ): Promise<void> {
   const { prisma, workerId } = deps;
   const taskId = job.data.taskId ?? job.id ?? job.name;
   if (!taskId) return;
 
   const logger = new TaskLogger(prisma, taskId, workerId);
+  const existing = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: { status: true, payload: true },
+  });
+  if (existing?.status === "SUCCESS") {
+    await scheduleJoinSync(prisma, deps.syncQueue, logger);
+    return;
+  }
+  if (
+    !existing ||
+    ["CANCELLED", "MANUAL_REVIEW", "FAILED_FINAL"].includes(existing.status)
+  )
+    return;
+  let persistedJoinPayload: Record<string, any> = {};
+  if (existing.payload) {
+    try {
+      persistedJoinPayload = JSON.parse(existing.payload) || {};
+    } catch {
+      persistedJoinPayload = {};
+    }
+  }
+  const effectiveDisableSmsUnlock =
+    job.data.disableSmsUnlock === true || persistedJoinPayload.disableSmsUnlock === true;
+  const effectiveSkipRtCapture =
+    job.data.skipRtCapture === true || persistedJoinPayload.skipRtCapture === true;
   const motherCredentials = job.data.credentials;
   const childCredentials = job.data.childCredentials;
 
@@ -120,43 +245,206 @@ export async function processRosettaFamilyJoin(
 
   try {
     await logger.updateStatus("RUNNING");
-    await logger.log("INFO", `[family-join] Mother ${motherCredentials.email} will invite ${childCredentials.email}`);
+    await logger.log(
+      "INFO",
+      `[family-join] Mother ${motherCredentials.email} will invite ${childCredentials.email}`,
+    );
 
-    motherSession = await loginAndGetPage(motherCredentials, deps, logger, "family-join-mother");
-    await executeInviteOnPage(motherSession.page, childCredentials.email, logger);
-    await releaseSession(deps, motherSession.browser, motherSession.profileId, motherSession.stopHeartbeat, motherCredentials.email);
+    motherSession = await loginAndGetPage(
+      motherCredentials,
+      deps,
+      logger,
+      "family-join-mother",
+      { disableSmsUnlock: effectiveDisableSmsUnlock },
+    );
+    await logger.checkCancelled();
+    await sameAccount(motherSession.page, motherCredentials.email);
+    const resolvedTargetGroupId =
+      job.data.familyTarget?.familyGroupId ??
+      (
+        await prisma.familyGroup.findFirst({
+          where: {
+            account: { loginEmail: { equals: motherCredentials.email, mode: "insensitive" } },
+          },
+          select: { id: true },
+        })
+      )?.id;
+    await executeInviteOnPage(
+      motherSession.page,
+      childCredentials.email,
+      logger,
+      prisma,
+      resolvedTargetGroupId,
+    );
+    if (resolvedTargetGroupId) {
+      await postTaskSync(
+        motherSession.page,
+        prisma,
+        resolvedTargetGroupId,
+        motherCredentials.email,
+        logger,
+      ).catch(() => {});
+    }
+    await releaseSession(
+      deps,
+      motherSession.browser,
+      motherSession.profileId,
+      motherSession.stopHeartbeat,
+      motherCredentials.email,
+    );
     motherSession = null;
 
-    await logger.log("INFO", `[family-join] Invite sent, logging in child ${childCredentials.email} to accept`);
-    childSession = await loginAndGetPage(childCredentials, deps, logger, "family-join-child");
-    const accepted = await handleAcceptInvite(childSession.page, {
-      loginEmail: childCredentials.email,
-      loginPassword: childCredentials.password,
-      totpSecret: childCredentials.totpSecret,
-    }, logger);
+    await logger.log(
+      "INFO",
+      `[family-join] Invite sent, logging in child ${childCredentials.email} to accept`,
+    );
+    childSession = await loginAndGetPage(
+      childCredentials,
+      deps,
+      logger,
+      "family-join-child",
+      { disableSmsUnlock: effectiveDisableSmsUnlock },
+    );
+    await dissolveEmptyFamily(
+      childSession.page,
+      childCredentials.email,
+      async () => {
+        await handleReAuthLoop(
+          childSession!.page,
+          {
+            loginEmail: childCredentials.email,
+            password: childCredentials.password,
+            totpSecret: childCredentials.totpSecret,
+          },
+          logger,
+          { logPrefix: "[dissolve-reauth]" },
+        );
+        return new URL(childSession!.page.url()).origin !== "https://accounts.google.com";
+      },
+      () => verifyFamilyInvitation(childSession!.page, childCredentials.email, motherCredentials.email),
+    );
+    const accepted = await acceptVerified(
+      childSession.page,
+      childCredentials.email,
+      motherCredentials.email,
+      () => logger.checkCancelled(),
+      undefined,
+      (level, msg) => logger.log(level, msg),
+    );
+    if (!accepted)
+      throw new FamilyReview("邀请结果尚未核实，请核对目标母号名单");
 
-    if (!accepted) {
-      await logger.updateStatus("FAILED_RETRYABLE", {
-        code: "ACCEPT_INVITE_FAILED",
-        message: `Child ${childCredentials.email} did not accept the family invitation`,
+    // ── Direct ACTIVE confirmation + Same-Window OAuth RT capture (eliminates 2nd child login & 2nd mother sync open!) ──
+    const childEmailLower = childCredentials.email.trim().toLowerCase();
+    const childRecord = await prisma.agentAccount.findFirst({
+      where: { loginEmail: { equals: childEmailLower, mode: "insensitive" } },
+      select: { id: true, refreshToken: true, health: true, status: true },
+    });
+    if (resolvedTargetGroupId) {
+      const targetGroup = await prisma.familyGroup.findUnique({
+        where: { id: resolvedTargetGroupId },
+        select: { id: true, accountId: true, availableSlots: true },
       });
-      throw new Error(`Child ${childCredentials.email} did not accept the family invitation`);
+      if (targetGroup) {
+        await prisma.$transaction(async (tx) => {
+          const existingMember = await tx.familyMember.findUnique({
+            where: { familyGroupId_email: { familyGroupId: targetGroup.id, email: childEmailLower } },
+          });
+          if (existingMember?.status === "PENDING") {
+            await activateMember(tx, targetGroup.id, childEmailLower);
+          } else if (!existingMember || existingMember.status === "REMOVED") {
+            await tx.familyMember.upsert({
+              where: { familyGroupId_email: { familyGroupId: targetGroup.id, email: childEmailLower } },
+              create: {
+                familyGroupId: targetGroup.id,
+                email: childEmailLower,
+                role: "member",
+                status: "ACTIVE",
+                joinedAt: new Date(),
+              },
+              update: { status: "ACTIVE", joinedAt: new Date(), removedAt: null },
+            });
+            await tx.familyGroup.update({
+              where: { id: targetGroup.id },
+              data: {
+                memberCount: { increment: 1 },
+                availableSlots: Math.max(0, targetGroup.availableSlots - 1),
+              },
+            });
+          }
+          if (childRecord) {
+            await tx.agentAccount.update({
+              where: { id: childRecord.id },
+              data: {
+                familyGroupId: targetGroup.id,
+                motherGroupId: targetGroup.id,
+                motherAccountId: targetGroup.accountId,
+                lastTaskId: taskId,
+                autoCheckAt: new Date(),
+                autoCheckGroup: targetGroup.id,
+                ...(childRecord.status === "REGISTERED" || childRecord.status === "PHONE_VERIFIED"
+                  ? { status: "IN_GROUP" }
+                  : {}),
+              },
+            });
+          }
+        });
+      }
+    }
+
+    const childNeedsRt =
+      !effectiveSkipRtCapture &&
+      (!childRecord?.refreshToken || (childRecord.health as { google?: string } | null)?.google === "REAUTH");
+    if (childNeedsRt) {
+      await captureInlineOAuthToken(
+        childSession.page,
+        {
+          loginEmail: childCredentials.email,
+          loginPassword: childCredentials.password,
+          totpSecret: childCredentials.totpSecret,
+        },
+        logger,
+        prisma,
+        {
+          role: "child",
+          targetId: childRecord?.id,
+          disableSmsUnlock: effectiveDisableSmsUnlock,
+          targetGroupId: resolvedTargetGroupId,
+          taskId,
+        },
+      );
+    } else if (childRecord?.refreshToken) {
+      await logger.log("INFO", `[family-join] 子号已有有效 RT，跳过重复 OAuth，直接排入 Ultra 权益核验 (${childCredentials.email})`);
     }
 
     await prisma.task.update({
-      where: { id: taskId },
+      where: { id: taskId, status: "RUNNING", ...leaseWhere(taskId) },
       data: {
         payload: JSON.stringify({
           action: "family-join",
           email: motherCredentials.email,
           childEmail: childCredentials.email,
-          result: { accepted: true, motherEmail: motherCredentials.email, childEmail: childCredentials.email },
+          result: {
+            accepted: true,
+            motherEmail: motherCredentials.email,
+            childEmail: childCredentials.email,
+          },
         }),
       },
     });
     await logger.updateStatus("SUCCESS");
-    await logger.log("INFO", `[family-join] ${childCredentials.email} joined ${motherCredentials.email}'s family`);
+    await logger.log(
+      "INFO",
+      `[family-join] ${childCredentials.email} joined ${motherCredentials.email}'s family`,
+    );
   } catch (error) {
+    if (error instanceof FamilyReview) {
+      await logger.updateStatus("MANUAL_REVIEW", {
+        code: error.code,
+        message: error.message,
+      });
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
     await logger.updateStatus("FAILED_RETRYABLE", {
       code: "FAMILY_JOIN_FAILED",
@@ -165,10 +453,22 @@ export async function processRosettaFamilyJoin(
     throw error;
   } finally {
     if (motherSession) {
-      await releaseSession(deps, motherSession.browser, motherSession.profileId, motherSession.stopHeartbeat, motherCredentials.email);
+      await releaseSession(
+        deps,
+        motherSession.browser,
+        motherSession.profileId,
+        motherSession.stopHeartbeat,
+        motherCredentials.email,
+      );
     }
     if (childSession) {
-      await releaseSession(deps, childSession.browser, childSession.profileId, childSession.stopHeartbeat, childCredentials.email);
+      await releaseSession(
+        deps,
+        childSession.browser,
+        childSession.profileId,
+        childSession.stopHeartbeat,
+        childCredentials.email,
+      );
     }
   }
 }
@@ -181,474 +481,523 @@ async function releaseSession(
   browser: WorkerBrowser,
   profileId: string,
   stopHeartbeat: (() => void) | null,
-  accountEmail: string
+  accountEmail: string,
 ) {
   const { adspower, pool, workerId } = deps;
   stopHeartbeat?.();
-  await browser.disconnect().catch(() => { });
-  await adspower.closeProfile(profileId).catch(() => { });
-  await pool.release(profileId, workerId).catch(() => { });
-  await pool.releaseAccount(`email:${accountEmail.toLowerCase()}`, workerId).catch(() => { });
+  await browser.disconnect().catch(() => {});
+  await pool.closeOwned(profileId, workerId, adspower).catch(() => {});
+  await pool.release(profileId, workerId).catch(() => {});
+  const owner = await deps.prisma.account.findFirst({
+    where: { loginEmail: accountEmail.toLowerCase() },
+    select: { id: true },
+  });
+  await pool
+    .releaseAccount(
+      owner?.id ?? `email:${accountEmail.toLowerCase()}`,
+      workerId,
+    )
+    .catch(() => {});
 }
 
-/**
- * Navigate to Google Family page and remove a member by email.
- */
-async function removeMemberFromFamily(
-  page: import("playwright").Page,
-  memberEmail: string,
-  logger: TaskLogger,
-  label: string
-): Promise<void> {
-  await logger.log("INFO", `[${label}] Navigating to family page...`);
-  await page.goto(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
-  await page.waitForTimeout(3000);
-
-  // Find and click the member card
-  const memberCards = await page.$$("[data-member-email], [data-email]");
-  let found = false;
-
-  // Try to find by email in data attributes or text content
-  for (const card of memberCards) {
-    const text = await card.textContent().catch(() => "");
-    const email = await card.getAttribute("data-member-email") ?? await card.getAttribute("data-email") ?? "";
-    if (email.toLowerCase() === memberEmail.toLowerCase() || text?.toLowerCase().includes(memberEmail.toLowerCase())) {
-      await card.click();
-      found = true;
-      break;
-    }
-  }
-
-  // Fallback: try finding by searching all visible text
-  if (!found) {
-    const allLinks = await page.$$("a, [role='link'], [role='listitem']");
-    for (const link of allLinks) {
-      const text = await link.textContent().catch(() => "");
-      if (text?.toLowerCase().includes(memberEmail.toLowerCase())) {
-        await link.click();
-        found = true;
-        break;
-      }
-    }
-  }
-
-  if (!found) {
-    // Try direct navigation to member removal
-    await logger.log("WARN", `[${label}] Could not find member card for ${memberEmail}, trying direct remove flow...`);
-    // Navigate to family details which may show members differently
-    await page.goto(`https://myaccount.google.com/family/details?hl=en`, { waitUntil: "domcontentloaded", timeout: 15000 });
-    await page.waitForTimeout(2000);
-  }
-
-  // Wait for member detail page / remove button
-  await page.waitForTimeout(2000);
-
-  // Look for remove button
-  const removeSelector = [
-    "button:has-text('Remove member')",
-    "button:has-text('Remove')",
-    "[aria-label*='Remove']",
-    "[aria-label*='remove']",
-  ];
-
-  let clicked = false;
-  for (const sel of removeSelector) {
-    const btn = await page.$(sel);
-    if (btn) {
-      await btn.click();
-      clicked = true;
-      await logger.log("INFO", `[${label}] Clicked remove button for ${memberEmail}`);
-      break;
-    }
-  }
-
-  if (!clicked) {
-    throw new Error(`[${label}] Could not find remove button for ${memberEmail}`);
-  }
-
-  // Confirm removal dialog
-  await page.waitForTimeout(2000);
-  const confirmSelectors = [
-    "button:has-text('Remove')",
-    "button:has-text('Confirm')",
-    "button:has-text('Yes')",
-    "[data-mdc-dialog-action='ok']",
-    "[data-mdc-dialog-action='accept']",
-  ];
-
-  for (const sel of confirmSelectors) {
-    const btn = await page.$(sel);
-    if (btn && await btn.isVisible()) {
-      await btn.click();
-      await logger.log("INFO", `[${label}] Confirmed removal of ${memberEmail}`);
-      break;
-    }
-  }
-
-  await page.waitForTimeout(3000);
-  await logger.log("INFO", `[${label}] Member ${memberEmail} removal completed`);
-}
-
-/**
- * Navigate to Google Family invite page and invite a new member.几个号池列表也要支持分页，不能一次性加载，另外我让你删除号码池模块，不是手机号池模块，就是包含批量上号、已上号账号的号码池
- */
-async function inviteMemberToFamily(
-  page: import("playwright").Page,
-  newEmail: string,
-  logger: TaskLogger,
-  label: string
-): Promise<void> {
-  await logger.log("INFO", `[${label}] Navigating to invite page...`);
-  await page.goto(FAMILY_INVITE_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
-  await page.waitForTimeout(3000);
-
-  // Find email input
-  const emailInput = await page.$("input[type='email'], input[aria-label*='email'], input[aria-label*='Email']")
-    ?? await page.$("input[type='text']");
-
-  if (!emailInput) {
-    throw new Error(`[${label}] Could not find email input on invite page`);
-  }
-
-  await emailInput.fill(newEmail);
-  await page.waitForTimeout(1000);
-
-  // Click send/invite button
-  const sendSelectors = [
-    "button:has-text('Send')",
-    "button:has-text('Invite')",
-    "button:has-text('Add')",
-    "[aria-label*='Send']",
-    "[aria-label*='send']",
-  ];
-
-  let sent = false;
-  for (const sel of sendSelectors) {
-    const btn = await page.$(sel);
-    if (btn && await btn.isVisible()) {
-      await btn.click();
-      sent = true;
-      await logger.log("INFO", `[${label}] Sent invite to ${newEmail}`);
-      break;
-    }
-  }
-
-  if (!sent) {
-    throw new Error(`[${label}] Could not find send/invite button`);
-  }
-
-  await page.waitForTimeout(3000);
-  await logger.log("INFO", `[${label}] Invite sent to ${newEmail}`);
-}
-
-/**
- * Accept a pending family group invitation.
- */
-async function acceptFamilyInvite(
-  page: import("playwright").Page,
-  logger: TaskLogger,
-  label: string
-): Promise<void> {
-  // Navigate to family page — pending invites should appear
-  await logger.log("INFO", `[${label}] Navigating to family page to accept invite...`);
-  await page.goto("https://myaccount.google.com/family?hl=en", { waitUntil: "domcontentloaded", timeout: 30000 });
-  await page.waitForTimeout(5000);
-
-  // Detect invitation link in Gmail or directly on family page
-  const acceptSelectors = [
-    "button:has-text('Join')",
-    "button:has-text('Accept')",
-    "a:has-text('Join')",
-    "a:has-text('Accept')",
-    "[aria-label*='Join']",
-    "[aria-label*='Accept']",
-  ];
-
-  let accepted = false;
-  for (const sel of acceptSelectors) {
-    const btn = await page.$(sel);
-    if (btn && await btn.isVisible()) {
-      await btn.click();
-      accepted = true;
-      await logger.log("INFO", `[${label}] Clicked accept/join button`);
-      break;
-    }
-  }
-
-  if (!accepted) {
-    // Try clicking any prominent button on the page
-    await logger.log("WARN", `[${label}] No explicit accept button found, looking for family invite flow...`);
-    // Check for invitation text
-    const bodyText = await page.textContent("body") ?? "";
-    if (bodyText.includes("invit") || bodyText.includes("join")) {
-      await logger.log("INFO", `[${label}] Invitation text detected, attempting to join...`);
-    }
-  }
-
-  // Wait for confirmation
-  await page.waitForTimeout(5000);
-
-  // Check if we're now a family member
-  const currentUrl = page.url();
-  const bodyText = await page.textContent("body") ?? "";
-  if (bodyText.includes("family group") || bodyText.includes("Family") || currentUrl.includes("/family/details")) {
-    await logger.log("INFO", `[${label}] Successfully joined family group`);
-  } else {
-    await logger.log("WARN", `[${label}] Join status uncertain — current URL: ${currentUrl}`);
-  }
-}
-
-
-// ============================================================
-// agent-replace processor
-// ============================================================
-
-export async function processAgentReplace(
+// Only durable console tasks use this path. Job payloads contain identifiers only.
+export async function processMemberFlow(
   job: Job,
-  deps: AgentPoolProcessorDeps
-): Promise<void> {
+  deps: AgentPoolProcessorDeps,
+) {
   const { prisma, workerId } = deps;
-  const data = job.data;
-  const taskId = data.taskId ?? job.id ?? job.name;
-
-  if (!taskId) return;
-  const logger = new TaskLogger(prisma, taskId, workerId);
-
-  const { oldEmail, newEmail, oldAccountId, newAccountId, groupId, targetPool,
-    motherCredentials, newCredentials } = data;
-
-  await logger.updateStatus("RUNNING");
-  await logger.log("INFO", `[agent-replace] Starting: ${oldEmail} → ${newEmail}`);
-
-  let motherSession: Awaited<ReturnType<typeof loginAndGetPage>> | null = null;
-  let childSession: Awaited<ReturnType<typeof loginAndGetPage>> | null = null;
-
+  const task = await prisma.task.findUniqueOrThrow({
+    where: { id: job.data.taskId },
+  });
+  const logger = new TaskLogger(prisma, task.id, workerId);
+  let session: Awaited<ReturnType<typeof loginAndGetPage>> | undefined;
+  let current = "";
+  async function close() {
+    if (!session) return;
+    const s = session;
+    session = undefined;
+    await releaseSession(
+      deps,
+      s.browser,
+      s.profileId,
+      s.stopHeartbeat,
+      current,
+    );
+  }
+  type Login = {
+    loginEmail: string;
+    loginPassword: string | null;
+    totpSecret: string | null;
+  };
+  let disableSmsUnlockFlag = false;
+  async function pageFor(a: Login) {
+    if (current !== a.loginEmail) await close();
+    if (!a.loginPassword) throw Error("缺少登录信息");
+    current = a.loginEmail;
+    if (!session)
+      session = await loginAndGetPage(
+        {
+          email: current,
+          password: a.loginPassword,
+          totpSecret: a.totpSecret ?? undefined,
+        },
+        deps,
+        logger,
+        "family",
+        { disableSmsUnlock: disableSmsUnlockFlag },
+      );
+    return session.page;
+  }
   try {
-    // ── Step 1: Login as mother, remove old member ──
-    await logger.log("INFO", "[agent-replace] Step 1/3: Login as mother to remove old member");
-    motherSession = await loginAndGetPage(motherCredentials, deps, logger, "mother");
-
-    await removeMemberFromFamily(motherSession.page, oldEmail, logger, "remove-old");
-
-    // Sync DB: mark FamilyMember as REMOVED + update group slots
-    await prisma.familyMember.updateMany({
-      where: { familyGroupId: groupId, email: oldEmail.toLowerCase(), status: { in: ["ACTIVE", "PENDING"] } },
-      data: { status: "REMOVED", removedAt: new Date() },
-    }).catch(() => { });
-    await prisma.familyGroup.update({
-      where: { id: groupId },
-      data: { availableSlots: { increment: 1 }, memberCount: { decrement: 1 } },
-    }).catch(() => { });
-    await logger.log("INFO", `[agent-replace] FamilyMember ${oldEmail} marked REMOVED`);
-
-    await logger.log("INFO", "[agent-replace] Old member removed, releasing mother session");
-    await releaseSession(deps, motherSession.browser, motherSession.profileId, motherSession.stopHeartbeat, motherCredentials.email);
-    motherSession = null;
-
-    // ── Step 2: Login as mother again, invite new member ──
-    await logger.log("INFO", "[agent-replace] Step 2/3: Login as mother to invite new member");
-    motherSession = await loginAndGetPage(motherCredentials, deps, logger, "mother-invite");
-
-    await inviteMemberToFamily(motherSession.page, newEmail, logger, "invite-new");
-
-    await logger.log("INFO", "[agent-replace] Invite sent, releasing mother session");
-    await releaseSession(deps, motherSession.browser, motherSession.profileId, motherSession.stopHeartbeat, motherCredentials.email);
-    motherSession = null;
-
-    // Brief pause to let invite propagate
-    await new Promise(r => setTimeout(r, 5000));
-
-    // ── Step 3: Login as new child, accept invite ──
-    await logger.log("INFO", "[agent-replace] Step 3/3: Login as new child to accept invite");
-    childSession = await loginAndGetPage(newCredentials, deps, logger, "child-accept");
-
-    await acceptFamilyInvite(childSession.page, logger, "accept-invite");
-
-    // Sync DB: upsert new FamilyMember as ACTIVE + update group slots
-    await prisma.familyMember.upsert({
-      where: { familyGroupId_email: { familyGroupId: groupId, email: newEmail.toLowerCase() } },
-      update: { status: "ACTIVE", joinedAt: new Date(), removedAt: null },
-      create: {
-        familyGroupId: groupId,
-        email: newEmail.toLowerCase(),
-        role: "member",
-        status: "ACTIVE",
-        joinedAt: new Date(),
+    const p = JSON.parse(task.payload);
+    disableSmsUnlockFlag = Boolean(p.disableSmsUnlock || job.data?.disableSmsUnlock);
+    const move = task.type === "AGENT_MIGRATE",
+      admin =
+        task.type === "REPLACE_MEMBER" ||
+        (move && task.source === "transfer" && p.inviteOnly === true),
+      replace = !move && (task.type === "AGENT_REPLACE" || admin);
+    const target = await prisma.familyGroup.findUniqueOrThrow({
+      where: { id: task.familyGroupId! },
+      include: { account: true },
+    });
+    const origin = move
+      ? await prisma.familyGroup.findUniqueOrThrow({
+          where: { id: p.oldGroupId },
+          include: { account: true },
+        })
+      : target;
+    const external = {
+      id: "",
+      loginPassword: null,
+      totpSecret: null,
+      banned: false,
+      motherGroupId: null,
+      pool: "",
+      status: "REGISTERED",
+    };
+    // A console replacement uses the original member ID for removal, but a
+    // pool child for acceptance. Do not apply the agent rotation ban/upload policy.
+    const managedReplacement = task.type === "REPLACE_MEMBER" && task.source === "console-family";
+    const inviteOnly = admin && !managedReplacement;
+    if (managedReplacement && (!p.childAccountId || p.motherEmail !== target.account.loginEmail))
+      throw Error("更换任务缺少可核实的母号或子号");
+    const child = inviteOnly
+      ? { ...external, loginEmail: p.newUserEmail }
+      : await prisma.agentAccount.findUniqueOrThrow({
+          where: { id: replace && !admin ? p.newAccountId : p.childAccountId },
+        });
+    const old = admin
+      ? { ...external, loginEmail: p.targetMemberEmail }
+      : replace
+        ? await prisma.agentAccount.findUniqueOrThrow({
+            where: { id: p.oldAccountId },
+          })
+        : child;
+    if (
+      (!inviteOnly && !child.loginPassword) ||
+      ("health" in child && (child.health as {blocked?:boolean}|null)?.blocked) ||
+      (managedReplacement && child.loginEmail.toLowerCase() !== p.newUserEmail) ||
+      child.banned ||
+      !target.account.loginPassword ||
+      target.status === "DISABLED" ||
+      target.account.status !== "HEALTHY" ||
+      target.accountId !== task.accountId ||
+      (!admin && child.loginEmail !== (replace ? p.newEmail : p.childEmail)) ||
+      (!admin && replace && old.loginEmail !== p.oldEmail) ||
+      child.loginEmail === target.account.loginEmail ||
+      (replace &&
+        (old.loginEmail === child.loginEmail ||
+          (!admin && old.motherGroupId && old.motherGroupId !== origin.id))) ||
+      origin.account.loginEmail === old.loginEmail ||
+      (move &&
+        (origin.account.loginEmail !== p.oldMotherEmail ||
+          target.account.loginEmail !== p.newMotherEmail ||
+          origin.id === target.id)) ||
+      (!admin &&
+        target.account.loginEmail !==
+          (move ? p.newMotherEmail : replace ? p.motherEmail : p.email)) ||
+      (child.motherGroupId &&
+        ![target.id, origin.id].includes(child.motherGroupId))
+    )
+      throw Error("母号、子号或家庭组状态已变化");
+    if (
+      task.seatEmail?.toLowerCase() !== child.loginEmail.toLowerCase() ||
+      (replace && task.replacesEmail !== old.loginEmail)
+    )
+      throw Error("目标组尚未预留空位");
+    await runFamilyFlow({
+      stage: task.stage,
+      move,
+      replace,
+      inviteOnly,
+      pendingSource: admin && p.originalMemberStatus === "PENDING",
+      async save(stage) {
+        await logger.checkCancelled();
+        const data: any = { stage };
+        if (stage === "invite" && replace) data.seatEmail = child.loginEmail;
+        if (
+          !(await prisma.$transaction(async (tx) => {
+            const ok = await tx.task.updateMany({
+              where: {
+                id: task.id,
+                status: "RUNNING",
+                attempt: task.attempt,
+                ...leaseWhere(task.id),
+                cancelRequested: false,
+              },
+              data,
+            });
+            if (ok.count && move && stage === "invite")
+              await tx.agentAccount.updateMany({
+                where: { id: child.id, motherGroupId: origin.id },
+                data: {
+                  motherGroupId: null,
+                  motherAccountId: null,
+                  familyGroupId: null,
+                },
+              });
+            return ok.count;
+          }))
+        )
+          throw Error("任务已停止");
+        await logger.log("INFO", "family-step " + stage);
       },
-    }).catch(() => { });
-    await prisma.familyGroup.update({
-      where: { id: groupId },
-      data: { availableSlots: { decrement: 1 }, memberCount: { increment: 1 } },
-    }).catch(() => { });
-    await logger.log("INFO", `[agent-replace] FamilyMember ${newEmail} upserted as ACTIVE`);
+      async roster(source) {
+        await logger.checkCancelled();
+        const group = source ? origin : target;
+        const email = (source ? old.loginEmail : child.loginEmail).toLowerCase();
+        const page = await pageFor(group.account);
+        await page.goto(GOOGLE_FAMILY_URL, {
+          waitUntil: "domcontentloaded",
+          timeout: 60000,
+        });
+        await sameAccount(page, group.account.loginEmail);
+        if (
+          !(await postTaskSync(
+            page,
+            prisma,
+            group.id,
+            group.account.loginEmail,
+            logger,
+          ))
+        )
+          throw Error("无法核实母号名单");
+        const row = await prisma.familyMember.findUnique({
+          where: { familyGroupId_email: { familyGroupId: group.id, email } },
+        });
+        if (row && /manager|owner|管理员|管理員/i.test(row.role))
+          throw Error("不能变更管理员");
 
-    await releaseSession(deps, childSession.browser, childSession.profileId, childSession.stopHeartbeat, newCredentials.email);
-    childSession = null;
-
-    // ── Step 4: Update database records ──
-    await logger.log("INFO", "[agent-replace] Updating database records...");
-
-    // Old account → banned
-    await prisma.agentAccount.update({
-      where: { id: oldAccountId },
-      data: { banned: true },
-    }).catch(e => logger.log("WARN", `Failed to mark old account banned: ${e}`));
-
-    // New account → same pool as old, with mother info
-    const oldAcc = await prisma.agentAccount.findUnique({ where: { id: oldAccountId } });
-    await prisma.agentAccount.update({
-      where: { id: newAccountId },
+        if (
+          !source &&
+          !row &&
+          (await prisma.familyMember.count({
+            where: {
+              familyGroupId: group.id,
+              status: { not: "REMOVED" },
+              email: { endsWith: "@gaia.unknown" },
+            },
+          }))
+        )
+          throw Error("名单中存在身份未知的成员，暂停邀请");
+        if (!source && (!row || row.status === "REMOVED")) {
+          const g = await prisma.familyGroup.findUniqueOrThrow({
+            where: { id: group.id },
+          });
+          if (g.memberCount + g.pendingInviteCount >= Math.min(5, g.maxMembers))
+            throw Error("目标组已满");
+        }
+        return !source && row?.status === "REMOVED"
+          ? "ABSENT"
+          : (row?.status ?? "ABSENT");
+      },
+      async remove() {
+        const members = await prisma.familyMember.findMany({
+          where: { familyGroupId: origin.id, status: { not: "REMOVED" } },
+        });
+        const m = members.find((m) => m.email === old.loginEmail);
+        if (
+          !m ||
+          (admin
+            ? m.id !== p.memberId || m.status !== p.originalMemberStatus
+            : m.status !== "ACTIVE")
+        )
+          throw Error("原成员身份不符");
+        if (
+          replace &&
+          (members.some(
+            (x) =>
+              x.email.toLowerCase() === child.loginEmail.toLowerCase() || x.email.endsWith("@gaia.unknown"),
+          ) ||
+            (await prisma.familyMember.count({
+              where: {
+                email: {equals:child.loginEmail,mode:"insensitive"},
+                status: { in: ["ACTIVE", "PENDING"] },
+              },
+            })))
+        )
+          throw Error("替换成员已在家庭组内或存在未知成员，保留原成员");
+        if (managedReplacement) {
+          const candidate = await prisma.agentAccount.findFirst({
+            where: { id:child.id, loginEmail:child.loginEmail, banned:false,
+              motherGroupId:null, motherAccountId:null, familyGroupId:null, loginPassword:{not:""} },
+            select:{id:true,health:true},
+          });
+          if (!candidate || (candidate.health as {blocked?:boolean}|null)?.blocked || await prisma.account.count({
+            where:{loginEmail:{equals:child.loginEmail,mode:"insensitive"}},
+          })) throw Error("新子号已不可用，保留原成员");
+        }
+        const page = await pageFor(origin.account);
+        await page.goto(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded" });
+        await sameAccount(page, origin.account.loginEmail);
+        await logger.checkCancelled();
+        await removeMemberOnPage(
+          page,
+          m.email,
+          logger,
+          {
+            password: origin.account.loginPassword ?? undefined,
+            totpSecret: origin.account.totpSecret ?? undefined,
+            googleMemberId: m.googleMemberId ?? undefined,
+            displayName: m.displayName ?? undefined,
+          },
+          new Set(
+            members
+              .filter((x) => x.id !== m.id && x.googleMemberId)
+              .map((x) => x.googleMemberId!),
+          ),
+          m.status,
+        );
+      },
+      async invite() {
+        const page = await pageFor(target.account);
+        await logger.checkCancelled();
+        await executeInviteOnPage(
+          page,
+          child.loginEmail,
+          logger,
+          prisma,
+          target.id,
+        );
+      },
+      async accept() {
+        const page = await pageFor(child);
+        await logger.checkCancelled();
+        await dissolveEmptyFamily(
+          page,
+          child.loginEmail,
+          async () => {
+            await handleReAuthLoop(
+              page,
+              {
+                loginEmail: child.loginEmail,
+                password: child.loginPassword,
+                totpSecret: child.totpSecret,
+              },
+              logger,
+              { logPrefix: "[dissolve-reauth]" },
+            );
+            return new URL(page.url()).origin !== "https://accounts.google.com";
+          },
+          () => verifyFamilyInvitation(page, child.loginEmail, target.account.loginEmail),
+        );
+        await logger.checkCancelled();
+        const confirmed = await acceptVerified(
+          page,
+          child.loginEmail,
+          target.account.loginEmail,
+          () => logger.checkCancelled(),
+          undefined,
+          (level, msg) => logger.log(level, msg),
+        );
+        // Promote confirmed PENDING->ACTIVE BEFORE inline RT/autoCheckAt update so PostgreSQL triggers
+        // and processAutoCheck always observe the active membership atomically.
+        let directlyActivated = false;
+        if (confirmed && task.type !== "REPLACE_MEMBER") {
+          const emailLower = child.loginEmail.toLowerCase();
+          const pendingCount = await prisma.familyMember.count({
+            where: { familyGroupId: target.id, email: emailLower, status: { in: ["PENDING", "ACTIVE"] } },
+          });
+          if (pendingCount === 1) {
+            await prisma.$transaction(async (tx) => {
+              await activateMember(tx, target.id, emailLower);
+            });
+            directlyActivated = true;
+          }
+        }
+        if (!inviteOnly && child.id && child.loginPassword) {
+          const freshChild = await prisma.agentAccount.findUnique({
+            where: { id: child.id },
+            select: { refreshToken: true, health: true },
+          });
+          const needsRt =
+            !p.skipRtCapture &&
+            (!freshChild?.refreshToken || (freshChild.health as { google?: string } | null)?.google === "REAUTH");
+          if (needsRt) {
+            await captureInlineOAuthToken(
+              page,
+              {
+                loginEmail: child.loginEmail,
+                loginPassword: child.loginPassword,
+                totpSecret: child.totpSecret ?? undefined,
+              },
+              logger,
+              prisma,
+              {
+                role: "child",
+                targetId: child.id,
+                disableSmsUnlock: Boolean(p.disableSmsUnlock),
+                targetGroupId: target.id,
+                taskId: task.id,
+              },
+            );
+          } else if (freshChild?.refreshToken && directlyActivated) {
+            await prisma.agentAccount.update({
+              where: { id: child.id },
+              data: { autoCheckAt: new Date(), autoCheckGroup: target.id },
+            });
+          }
+        }
+        return directlyActivated;
+      },
+      async commit() {
+        await prisma.$transaction(async (tx) => {
+          if (inviteOnly) {
+            await tx.agentAccount.updateMany({
+              where: { loginEmail: old.loginEmail, motherGroupId: origin.id },
+              data: {
+                motherGroupId: null,
+                motherAccountId: null,
+                familyGroupId: null,
+              },
+            });
+            if (task.orderId)
+              await tx.order.update({
+                where: {
+                  id: task.orderId,
+                  familyGroupId: target.id,
+                  userEmail: old.loginEmail,
+                },
+                data: { userEmail: child.loginEmail, status: "INVITE_SENT" },
+              });
+            await tx.task.update({
+              where: {
+                id: task.id,
+                status: "RUNNING",
+                attempt: task.attempt,
+                ...leaseWhere(task.id),
+              },
+              data: {
+                stage: "done",
+                status: move ? "INVITE_SENT" : "REPLACED_AND_INVITE_SENT",
+                operationKey: null,
+                finishedAt: new Date(),
+              },
+            });
+            return;
+          }
+          const email = child.loginEmail.toLowerCase();
+          // Do not promote a pending invitation if a concurrent sync changed the roster.
+          const active = await tx.$queryRaw<Array<{id:string}>>`
+            SELECT id FROM "FamilyMember" WHERE "familyGroupId"=${target.id}
+              AND email=${email} AND status='ACTIVE' FOR UPDATE`;
+          if (active.length !== 1) throw Error("母号名单已变化，请重新核实入组结果");
+          await activateMember(tx, target.id, email);
+          if (p.memberExpiresAt && task.type === "ACCEPT_INVITE") {
+            await tx.familyMember.update({
+              where: {familyGroupId_email: {familyGroupId:target.id,email}},
+              data: {expiresAt:new Date(p.memberExpiresAt)},
+            });
+          }
+          if (replace && !admin)
+            await tx.agentAccount.update({
+              where: {
+                id: old.id,
+                loginEmail: old.loginEmail,
+                OR: [{ motherGroupId: origin.id }, { motherGroupId: null }],
+              },
+              data: {
+                banned: true,
+                motherGroupId: null,
+                familyGroupId: null,
+                motherAccountId: null,
+              },
+            });
+          await tx.agentAccount.update({
+            where: {
+              id: child.id,
+              loginEmail: child.loginEmail,
+              banned: false,
+              OR: [
+                { motherGroupId: null },
+                { motherGroupId: { in: [origin.id, target.id] } },
+              ],
+            },
+            data: {
+              motherAccountId: target.accountId,
+              motherGroupId: target.id,
+              familyGroupId: target.id,
+              lastTaskId: task.id,
+              ...(replace && !admin
+                ? {
+                    pool: p.targetPool ?? old.pool,
+                    uploadedToPool: new Date(),
+                    uploadedAt: new Date(),
+                    status: "UPLOADED" as const,
+                  }
+                : child.status === "REGISTERED" ||
+                    child.status === "PHONE_VERIFIED"
+                  ? { status: "IN_GROUP" as const }
+                  : {}),
+            },
+          });
+          await tx.task.update({
+            where: {
+              id: task.id,
+              status: "RUNNING",
+              attempt: task.attempt,
+              ...leaseWhere(task.id),
+            },
+            data: {
+              stage: "done",
+              status: "SUCCESS",
+              operationKey: null,
+              finishedAt: new Date(),
+              lastErrorCode: null,
+              lastErrorMessage: null,
+            },
+          });
+        });
+      },
+    });
+  } catch (e) {
+    await prisma.task.updateMany({
+      where: {
+        id: task.id,
+        status: "RUNNING",
+        attempt: task.attempt,
+        ...leaseWhere(task.id),
+        cancelRequested: true,
+      },
+      data: { status: "CANCELLED", operationKey: null, finishedAt: new Date() },
+    });
+    await prisma.task.updateMany({
+      where: {
+        id: task.id,
+        status: "RUNNING",
+        attempt: task.attempt,
+        ...leaseWhere(task.id),
+      },
       data: {
-        pool: targetPool ?? oldAcc?.pool ?? "no_ban",
-        banned: false,
-        uploadedToPool: new Date(),
-        motherAccountId: oldAcc?.motherAccountId ?? null,
-        motherGroupId: groupId,
-        familyGroupId: groupId,
-        status: "UPLOADED",
-        uploadedAt: new Date(),
+        status: "MANUAL_REVIEW",
+        finishedAt: new Date(),
+        lastErrorCode: "STEP_UNCONFIRMED",
+        lastErrorMessage: safeTaskText(
+          e instanceof Error ? e.message : String(e),
+        ),
       },
-    }).catch(e => logger.log("WARN", `Failed to update new account: ${e}`));
-
-    await logger.updateStatus("SUCCESS");
-    await logger.log("INFO", `[agent-replace] Completed: ${oldEmail} → ${newEmail}`);
-
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    await logger.log("ERROR", `[agent-replace] Failed: ${msg}`);
-    await logger.updateStatus("FAILED_FINAL", {
-      code: "AGENT_REPLACE_ERROR",
-      message: msg,
     });
   } finally {
-    if (motherSession) {
-      await releaseSession(deps, motherSession.browser, motherSession.profileId, motherSession.stopHeartbeat, motherCredentials.email).catch(() => { });
-    }
-    if (childSession) {
-      await releaseSession(deps, childSession.browser, childSession.profileId, childSession.stopHeartbeat, newCredentials.email).catch(() => { });
-    }
-  }
-}
-
-
-// ============================================================
-// agent-migrate processor
-// ============================================================
-
-export async function processAgentMigrate(
-  job: Job,
-  deps: AgentPoolProcessorDeps
-): Promise<void> {
-  const { prisma, workerId } = deps;
-  const data = job.data;
-  const taskId = data.taskId ?? job.id ?? job.name;
-
-  if (!taskId) return;
-  const logger = new TaskLogger(prisma, taskId, workerId);
-
-  const { childEmail, childAccountId, oldGroupId, newGroupId,
-    childCredentials, oldMotherCredentials, newMotherCredentials } = data;
-
-  await logger.updateStatus("RUNNING");
-  await logger.log("INFO", `[agent-migrate] Starting: ${childEmail} from old group → new group`);
-
-  let session: Awaited<ReturnType<typeof loginAndGetPage>> | null = null;
-  let currentSessionEmail = "";
-
-  try {
-    // ── Step 1: Login as old mother, remove child ──
-    await logger.log("INFO", "[agent-migrate] Step 1/3: Login as old mother to remove child");
-    currentSessionEmail = oldMotherCredentials.email;
-    session = await loginAndGetPage(oldMotherCredentials, deps, logger, "old-mother");
-
-    await removeMemberFromFamily(session.page, childEmail, logger, "remove-child");
-
-    // Sync DB: mark old FamilyMember as REMOVED + update old group slots
-    await prisma.familyMember.updateMany({
-      where: { familyGroupId: oldGroupId, email: childEmail.toLowerCase(), status: { in: ["ACTIVE", "PENDING"] } },
-      data: { status: "REMOVED", removedAt: new Date() },
-    }).catch(() => { });
-    await prisma.familyGroup.update({
-      where: { id: oldGroupId },
-      data: { availableSlots: { increment: 1 }, memberCount: { decrement: 1 } },
-    }).catch(() => { });
-    await logger.log("INFO", `[agent-migrate] FamilyMember ${childEmail} marked REMOVED in old group`);
-
-    await releaseSession(deps, session.browser, session.profileId, session.stopHeartbeat, currentSessionEmail);
-    session = null;
-
-    // ── Step 2: Login as new mother, invite child ──
-    await logger.log("INFO", "[agent-migrate] Step 2/3: Login as new mother to invite child");
-    currentSessionEmail = newMotherCredentials.email;
-    session = await loginAndGetPage(newMotherCredentials, deps, logger, "new-mother");
-
-    await inviteMemberToFamily(session.page, childEmail, logger, "invite-child");
-
-    await releaseSession(deps, session.browser, session.profileId, session.stopHeartbeat, currentSessionEmail);
-    session = null;
-
-    // Brief pause
-    await new Promise(r => setTimeout(r, 5000));
-
-    // ── Step 3: Login as child, accept invite ──
-    await logger.log("INFO", "[agent-migrate] Step 3/3: Login as child to accept invite");
-    currentSessionEmail = childCredentials.email;
-    session = await loginAndGetPage(childCredentials, deps, logger, "child-accept");
-
-    await acceptFamilyInvite(session.page, logger, "child-accept");
-
-    // Sync DB: upsert new FamilyMember as ACTIVE + update new group slots
-    await prisma.familyMember.upsert({
-      where: { familyGroupId_email: { familyGroupId: newGroupId, email: childEmail.toLowerCase() } },
-      update: { status: "ACTIVE", joinedAt: new Date(), removedAt: null },
-      create: {
-        familyGroupId: newGroupId,
-        email: childEmail.toLowerCase(),
-        role: "member",
-        status: "ACTIVE",
-        joinedAt: new Date(),
-      },
-    }).catch(() => { });
-    await prisma.familyGroup.update({
-      where: { id: newGroupId },
-      data: { availableSlots: { decrement: 1 }, memberCount: { increment: 1 } },
-    }).catch(() => { });
-    await logger.log("INFO", `[agent-migrate] FamilyMember ${childEmail} upserted as ACTIVE in new group`);
-
-    await releaseSession(deps, session.browser, session.profileId, session.stopHeartbeat, currentSessionEmail);
-    session = null;
-
-    // ── Step 4: Update database ──
-    await logger.log("INFO", "[agent-migrate] Updating database records...");
-
-    // Get new group's mother account
-    const newGroup = await prisma.familyGroup.findUnique({
-      where: { id: newGroupId },
-      select: { id: true, accountId: true },
-    });
-
-    await prisma.agentAccount.update({
-      where: { id: childAccountId },
-      data: {
-        motherAccountId: newGroup?.accountId ?? null,
-        motherGroupId: newGroupId,
-        familyGroupId: newGroupId,
-      },
-    }).catch(e => logger.log("WARN", `Failed to update child account: ${e}`));
-
-    await logger.updateStatus("SUCCESS");
-    await logger.log("INFO", `[agent-migrate] Completed: ${childEmail} migrated to new group`);
-
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    await logger.log("ERROR", `[agent-migrate] Failed: ${msg}`);
-    await logger.updateStatus("FAILED_FINAL", {
-      code: "AGENT_MIGRATE_ERROR",
-      message: msg,
-    });
-  } finally {
-    if (session) {
-      await releaseSession(deps, session.browser, session.profileId, session.stopHeartbeat, currentSessionEmail).catch(() => { });
-    }
+    await close();
   }
 }

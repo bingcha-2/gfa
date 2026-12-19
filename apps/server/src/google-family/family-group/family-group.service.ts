@@ -1,7 +1,11 @@
+import {childHealth,healthIssue} from "../automation/child-health";
+import { bindSql, removalKey } from "@gfa/shared";
+import { rosterFields, currentFamilyUse } from "./roster";
+import { automaticFamilyWhere, invitationBlock } from "./invite-eligibility";
 import { Injectable, NotFoundException, BadRequestException } from "@nestjs/common";
 import { InjectQueue } from "@nestjs/bullmq";
 import { Queue } from "bullmq";
-import { FamilyGroup } from "@prisma/client";
+import { FamilyGroup, Prisma } from "@prisma/client";
 
 import { PrismaService } from "../../shared/prisma/prisma.service";
 import { QUEUE_NAMES, TASK_TYPES, JOB_DEFAULTS } from "@gfa/shared";
@@ -18,12 +22,16 @@ export class FamilyGroupService {
     @InjectQueue(QUEUE_NAMES.invite)
     private readonly inviteQueue: Queue,
     @InjectQueue(QUEUE_NAMES.replace)
-    private readonly replaceQueue: Queue
+    private readonly replaceQueue: Queue,
+    @InjectQueue(QUEUE_NAMES.automation) private readonly automationQueue?:Queue
   ) {}
 
-  async findAll(opts?: { accountId?: string; memberEmail?: string }) {
+  async findAll(opts?: { accountId?: string; memberEmail?: string; includeArchived?: boolean }) {
     const where: Record<string, any> = {};
     if (opts?.accountId) where.accountId = opts.accountId;
+    if (!opts?.includeArchived && !opts?.accountId) {
+      where.account = { archivedAt: null };
+    }
     if (opts?.memberEmail) {
       const search = opts.memberEmail.trim().toLowerCase();
       where.OR = [
@@ -43,6 +51,7 @@ export class FamilyGroupService {
             id: true,
             name: true,
             loginEmail: true,
+            archivedAt: true,
             status: true,
             syncError: true,
             subscriptionExpiresAt: true,
@@ -50,6 +59,9 @@ export class FamilyGroupService {
             subscriptionStatusUpdatedAt: true,
             subscriptionPlan: true,
             notes: true,
+            createdAt: true,
+            refreshToken: true,
+            health: true,
           },
         },
         _count: {
@@ -59,19 +71,31 @@ export class FamilyGroupService {
           },
         },
         members: {
-          where: { status: "PENDING" },
-          select: { id: true, createdAt: true },
+          where: { status: { in: ["ACTIVE", "PENDING"] } },
+          select: { ...rosterFields.members.select, id: true, createdAt: true },
         },
       },
     });
 
-    // Sort: ACTIVE groups first (by subscription expiry desc), MANUAL_ONLY last (by suspension time desc)
+    const isUltraPlan = (plan?: string | null) => Boolean(plan && /ultra/i.test(plan));
+
+    const now = Date.now();
+    const usage = new Map(groups.map(group => [group.id, currentFamilyUse(group, now)]));
+    // Sort: ACTIVE groups first (Ultra 30 TB first, then subscription expiry desc), MANUAL_ONLY last
     const GROUP_STATUS_ORDER: Record<string, number> = { ACTIVE: 0, DISABLED: 1, MANUAL_ONLY: 2 };
     groups.sort((a, b) => {
       const aOrder = GROUP_STATUS_ORDER[a.status] ?? 1;
       const bOrder = GROUP_STATUS_ORDER[b.status] ?? 1;
       if (aOrder !== bOrder) return aOrder - bOrder;
 
+      const left = usage.get(a.id)!;
+      const right = usage.get(b.id)!;
+      if (left.tier !== right.tier) return right.tier - left.tier;
+      if (left.frequent) {
+        const diff = right.roster.childCount - left.roster.childCount ||
+          right.roster.pendingChildCount - left.roster.pendingChildCount || right.expiry - left.expiry;
+        if (diff) return diff;
+      }
       if (a.status === "MANUAL_ONLY") {
         // Among MANUAL_ONLY: more recently suspended first
         const aTime = a.account?.subscriptionStatusUpdatedAt?.getTime() ?? 0;
@@ -79,22 +103,59 @@ export class FamilyGroupService {
         return bTime - aTime;
       }
 
-      // Among ACTIVE: longer subscription (later expiry) first
+      // Among ACTIVE: Google AI Ultra plans first, then longer subscription (later expiry) first
+      const ultraDiff = Number(isUltraPlan(b.account?.subscriptionPlan)) - Number(isUltraPlan(a.account?.subscriptionPlan));
+      if (ultraDiff !== 0) return ultraDiff;
       const aExp = a.account?.subscriptionExpiresAt?.getTime() ?? 0;
       const bExp = b.account?.subscriptionExpiresAt?.getTime() ?? 0;
       return bExp - aExp;
     });
 
     const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
-    const now = Date.now();
+    const managedChildren = await this.prisma.agentAccount.findMany({
+      select: { loginEmail: true, health:true, banned:true },
+    });
+    const issues = new Map(managedChildren.map(c=>[c.loginEmail.trim().toLowerCase(),healthIssue(childHealth(c.health),c.banned)]));
+    const managedEmailSet = new Set(
+      managedChildren.map((c) => c.loginEmail.trim().toLowerCase()),
+    );
 
-    return groups.map(({ members: pendingMembers, ...g }) => ({
-      ...g,
-      pendingMemberCount: pendingMembers.length,
-      pendingOver3DaysCount: pendingMembers.filter(
-        (m) => now - m.createdAt.getTime() > THREE_DAYS_MS
-      ).length,
-    }));
+    return groups.map(({ members: groupMembers, ...g }) => {
+      const activeMembers = groupMembers.filter((m) => m.status === "ACTIVE");
+      const pendingMembers = groupMembers.filter((m) => m.status === "PENDING");
+      const ownerEmail = (g.account?.loginEmail ?? "").trim().toLowerCase();
+      const unmanagedChildCount = groupMembers.filter((m) => {
+        const email = m.email.trim().toLowerCase();
+        if (!email || email === ownerEmail) return false;
+        if (/owner|manager|管理员|管理員/i.test(m.role ?? "")) return false;
+        return !managedEmailSet.has(email);
+      }).length;
+      const { refreshToken, health, ...safeAccount } = (g.account ?? {}) as any;
+      return {
+        ...g,
+        account: g.account
+          ? {
+              ...safeAccount,
+              hasToken: Boolean(refreshToken),
+              health: childHealth(health) ?? null,
+            }
+          : null,
+        ...usage.get(g.id)!.roster,
+        frequentMother: usage.get(g.id)!.frequent,
+        childIssues: activeMembers.flatMap(m=>{
+          const email=m.email.trim().toLowerCase();
+          const issue=issues.get(email);
+          return issue && email!==ownerEmail && !/owner|manager|管理员|管理員/i.test(m.role??"") ? [{email,issue}] : [];
+        }),
+        unmanagedChildCount,
+        memberCount: g.lastSyncedAt ? activeMembers.length : g.memberCount,
+        pendingInviteCount: g.lastSyncedAt ? pendingMembers.length : g.pendingInviteCount,
+        pendingMemberCount: pendingMembers.length,
+        pendingOver3DaysCount: pendingMembers.filter(
+          (m) => now - m.createdAt.getTime() > THREE_DAYS_MS
+        ).length,
+      };
+    });
   }
 
   /**
@@ -107,17 +168,17 @@ export class FamilyGroupService {
     count: number;
     groups: Array<{ groupId: string; groupName: string; memberStatus: string; joinedAt: string | null }>;
   }>> {
-    // Step 1: find emails that appear in more than one ACTIVE group (ACTIVE + PENDING members)
+    // Step 1: find emails that appear in more than one enabled group (ACTIVE + PENDING members)
     const duplicates = await this.prisma.$queryRaw<
       { email: string; cnt: number }[]
     >`
-      SELECT LOWER(fm.email) as email, COUNT(DISTINCT fm.familyGroupId) as cnt
-      FROM FamilyMember fm
-      JOIN FamilyGroup fg ON fg.id = fm.familyGroupId
+      SELECT LOWER(fm.email) as email, COUNT(DISTINCT fm."familyGroupId") as cnt
+      FROM "FamilyMember" fm
+      JOIN "FamilyGroup" fg ON fg.id = fm."familyGroupId"
       WHERE fm.status IN ('ACTIVE', 'PENDING')
-        AND fg.status = 'ACTIVE'
+        AND fg.status IN ('ACTIVE', 'MANUAL_ONLY')
       GROUP BY LOWER(fm.email)
-      HAVING COUNT(DISTINCT fm.familyGroupId) > 1
+      HAVING COUNT(DISTINCT fm."familyGroupId") > 1
       ORDER BY cnt DESC, email ASC
     `;
 
@@ -129,7 +190,7 @@ export class FamilyGroupService {
     const members = await this.prisma.familyMember.findMany({
       where: {
         status: { in: ["ACTIVE", "PENDING"] },
-        familyGroup: { status: "ACTIVE" },
+        familyGroup: { status: { in: ["ACTIVE", "MANUAL_ONLY"] } },
       },
       select: {
         email: true,
@@ -180,7 +241,7 @@ export class FamilyGroupService {
 
     // Lookup recent tasks for this group to attach latestTask per member
     const tasks = await this.prisma.task.findMany({
-      where: { familyGroupId: id, type: { in: ["INVITE_MEMBER", "REMOVE_MEMBER", "REPLACE_MEMBER"] } },
+      where: { familyGroupId: id, type: { in: ["INVITE_MEMBER", "REMOVE_MEMBER", "REPLACE_MEMBER", "ACCEPT_INVITE"] } },
       orderBy: { createdAt: "desc" },
       take: 200,
       select: { type: true, status: true, payload: true, createdAt: true },
@@ -191,7 +252,7 @@ export class FamilyGroupService {
     for (const t of tasks) {
       try {
         const pl = JSON.parse(t.payload);
-        const email = (pl.userEmail || pl.memberEmail || pl.targetMemberEmail || "").toLowerCase();
+        const email = (pl.childEmail || pl.userEmail || pl.memberEmail || pl.targetMemberEmail || "").toLowerCase();
         if (email && !taskMap.has(email)) {
           taskMap.set(email, { type: t.type, status: t.status, createdAt: t.createdAt.toISOString() });
         }
@@ -206,14 +267,27 @@ export class FamilyGroupService {
       } catch {}
     }
 
-    // Attach derived isInGroup field and latestTask to each member
+    const managedChildren = await this.prisma.agentAccount.findMany({
+      select: { id: true, loginEmail: true },
+    });
+    const managedMap = new Map(
+      managedChildren.map((c) => [c.loginEmail.trim().toLowerCase(), c.id]),
+    );
+
+    // Attach derived isInGroup, isManagedChild, managedChildId, and latestTask to each member
     return {
       ...withAccount,
-      members: withAccount.members.map((m) => ({
-        ...m,
-        isInGroup: m.status === "ACTIVE",
-        latestTask: taskMap.get(m.email.toLowerCase()) ?? null,
-      })),
+      members: withAccount.members.map((m) => {
+        const emailKey = m.email.trim().toLowerCase();
+        const managedChildId = managedMap.get(emailKey) ?? null;
+        return {
+          ...m,
+          isInGroup: m.status === "ACTIVE",
+          isManagedChild: managedChildId !== null,
+          managedChildId,
+          latestTask: taskMap.get(emailKey) ?? null,
+        };
+      }),
     };
   }
 
@@ -224,10 +298,11 @@ export class FamilyGroupService {
   }) {
     return this.prisma.familyGroup.create({
       data: {
+        status: "MANUAL_ONLY",
         accountId: data.accountId,
         groupName: data.groupName,
         maxMembers: data.maxMembers ?? 5,
-        availableSlots: data.maxMembers ?? 5
+        availableSlots: 0
       }
     });
   }
@@ -247,34 +322,59 @@ export class FamilyGroupService {
     return members.map((m) => ({ ...m, isInGroup: m.status === "ACTIVE" }));
   }
 
-  async triggerSync(groupId: string) {
+  async triggerSync(groupId: string, opts?: { disableSmsUnlock?: boolean }) {
     const group = await this.findOne(groupId);
 
     if (!group.account) {
       throw new NotFoundException("Account not found for family group");
     }
 
-    // Create a Task record first so TaskLogger can write TaskLog rows (avoids P2003)
-    const task = await this.prisma.task.create({
-      data: {
+    const key = "sync-" + groupId;
+    const payload = {
+      familyGroupId: groupId,
+      accountId: group.accountId,
+      readOnly: false,
+      ignoreCooldown: true,
+      ...(opts?.disableSmsUnlock === true ? { disableSmsUnlock: true } : {}),
+    };
+    const task = await this.prisma.task.upsert({
+      where: { operationKey: key },
+      update: {},
+      create: {
+        operationKey: key,
         type: "SYNC_FAMILY_GROUP",
         familyGroupId: groupId,
         accountId: group.accountId,
-        payload: JSON.stringify({ familyGroupId: groupId, accountId: group.accountId })
-      }
+        payload: JSON.stringify(payload),
+      },
     });
-
-    try {
-      const job = await this.syncQueue.add(
-        "sync-family-group",
-        { taskId: task.id, familyGroupId: groupId, accountId: group.accountId, ignoreCooldown: true },
-        { ...JOB_DEFAULTS, jobId: task.id }
-      );
-      return { queued: true, jobId: job.id, taskId: task.id };
-    } catch (queueError) {
-      await this.prisma.task.delete({ where: { id: task.id } }).catch(() => {});
-      throw queueError;
+    if (opts?.disableSmsUnlock === true) {
+      let existingPayload: Record<string, any> = {};
+      try {
+        existingPayload = JSON.parse(task.payload || "{}") || {};
+      } catch {
+        existingPayload = {};
+      }
+      if (existingPayload.disableSmsUnlock !== true) {
+        const merged = await this.prisma.task.updateMany({
+          where: { id: task.id, status: "PENDING" },
+          data: { payload: JSON.stringify({ ...existingPayload, disableSmsUnlock: true }) },
+        });
+        if (!merged.count) {
+          throw new BadRequestException("该家庭组已有允许二验码的同步任务正在运行，为保护二验码余量已拒绝合并");
+        }
+        const waitingJob = await this.syncQueue.getJob(task.id).catch(() => null);
+        if (waitingJob) {
+          await waitingJob.updateData({ ...waitingJob.data, disableSmsUnlock: true }).catch(() => {});
+        }
+      }
     }
+    if (task.status === "PENDING") {
+      await this.syncQueue
+        .add("sync-family-group", { ...payload, taskId: task.id }, { ...JOB_DEFAULTS, jobId: task.id })
+        .catch(() => undefined);
+    }
+    return { queued: true, jobId: task.id, taskId: task.id };
   }
 
   /**
@@ -306,21 +406,19 @@ export class FamilyGroupService {
       // Remember original status for potential rollback
       const originalStatus = member.status;
 
-      // Optimistic lock: mark as REMOVING to prevent double-remove race
-      await tx.familyMember.update({
-        where: { id: member.id },
-        data: { status: "PENDING" }
-      });
-
+      if (member.email.toLowerCase() === group.account!.loginEmail.toLowerCase() || /manager|owner|管理员|管理員/i.test(member.role)) {
+        throw new BadRequestException("不能移除母号");
+      }
       const task = await tx.task.create({
         data: {
           type: "REMOVE_MEMBER",
+          operationKey: removalKey(groupId, memberEmail),
           familyGroupId: groupId,
           accountId: group.accountId,
           payload: JSON.stringify({
             familyGroupId: groupId,
             accountId: group.accountId,
-            memberEmail
+            memberEmail, memberId:member.id, originalMemberStatus: originalStatus
           })
         }
       });
@@ -342,24 +440,14 @@ export class FamilyGroupService {
           familyGroupId: groupId,
           accountId: group.accountId,
           memberEmail,
-          originalMemberStatus: result.originalStatus,
+          memberId:result.memberId,originalMemberStatus: result.originalStatus,
           ignoreCooldown: true
         },
         { ...JOB_DEFAULTS, jobId: result.task.id }
       );
-    } catch (queueError) {
-      // Queue add failed — rollback to original status
-      await this.prisma.familyMember.updateMany({
-        where: { familyGroupId: groupId, email: memberEmail, status: "PENDING" },
-        data: { status: result.originalStatus }
-      }).catch(() => {});
-
-      // Clean up orphaned task
-      await this.prisma.task.delete({ where: { id: result.task.id } }).catch(() => {});
-
-      throw queueError;
+    } catch {
+      await this.prisma.task.updateMany({where:{id:result.task.id,status:"PENDING"},data:{lastErrorCode:"WAITING_DELIVERY"}});
     }
-
     return { queued: true, taskId: result.task.id };
   }
 
@@ -389,6 +477,7 @@ export class FamilyGroupService {
     // R3-B: deduplicate emails at entry to avoid confusing alreadyRemoved false-positives
     const uniqueEmails = [...new Set(memberEmails.map((e) => e.trim().toLowerCase()))];
 
+    const batch = uniqueEmails.length>1 ? await this.prisma.operationBatch.create({data:{title:"批量移除成员"}}) : null;
     for (const normEmail of uniqueEmails) {
 
       const outcome = await this.prisma.$transaction(async (tx) => {
@@ -400,19 +489,19 @@ export class FamilyGroupService {
         // Only ACTIVE and PENDING (invited-not-yet-accepted) can be removed
         if (member.status !== "ACTIVE" && member.status !== "PENDING") return "alreadyRemoved" as const;
 
-        // Optimistic lock: mark PENDING to prevent concurrent double-remove
-        await tx.familyMember.update({ where: { id: member.id }, data: { status: "PENDING" } });
-
+        if (member.email.toLowerCase() === group.account!.loginEmail.toLowerCase() || /manager|owner|管理员|管理員/i.test(member.role)) return "notFound" as const;
+        const operationKey = removalKey(groupId, normEmail);
+        if (await tx.task.findUnique({ where: { operationKey } })) return "alreadyRemoved" as const;
         const task = await tx.task.create({
           data: {
-            type: "REMOVE_MEMBER",
+            type: "REMOVE_MEMBER", operationKey, batchId:batch?.id,
             familyGroupId: groupId,
             accountId: group.accountId,
-            payload: JSON.stringify({ familyGroupId: groupId, accountId: group.accountId, memberEmail: normEmail })
+            payload: JSON.stringify({ familyGroupId: groupId, accountId: group.accountId, memberEmail: normEmail, memberId:member.id, originalMemberStatus:member.status })
           }
         });
 
-        return { outcome: "queued" as const, taskId: task.id, memberId: member.id };
+        return { outcome: "queued" as const, taskId: task.id, memberId: member.id, originalMemberStatus:member.status };
       });
 
       if (outcome === "notFound") {
@@ -424,29 +513,60 @@ export class FamilyGroupService {
         try {
           await this.removeQueue.add(
             "remove-member",
-            { taskId: outcome.taskId, familyGroupId: groupId, accountId: group.accountId, memberEmail: normEmail, ignoreCooldown: true },
+            { taskId: outcome.taskId, familyGroupId: groupId, accountId: group.accountId, memberEmail: normEmail, memberId:outcome.memberId, originalMemberStatus:outcome.originalMemberStatus, ignoreCooldown: true },
             {
               ...JOB_DEFAULTS,
               jobId: outcome.taskId, // use unique DB task ID — fixed dedup key caused repeated removes to be silently swallowed
             }
           );
           result.queued.push(normEmail);
-        } catch (queueError) {
-          // Rollback PENDING → ACTIVE so the member can be retried later
-          await this.prisma.familyMember.update({
-            where: { id: outcome.memberId },
-            data: { status: "ACTIVE" }
-          }).catch(() => {});
-          // Delete orphaned Task record
-          await this.prisma.task.delete({ where: { id: outcome.taskId } }).catch(() => {});
-          // Individual email failure should not abort the rest of the batch.
-          // Surface it explicitly so callers can retry instead of treating it as business-state.
-          result.failed.push(normEmail);
+        } catch {
+          await this.prisma.task.updateMany({where:{id:outcome.taskId,status:"PENDING"},data:{lastErrorCode:"WAITING_DELIVERY"}});
+          result.queued.push(normEmail);
         }
       }
     }
 
     return result;
+  }
+
+  // Resolve pool membership on the server. A disabled or unavailable child must
+  // never silently fall back to sending an external invitation.
+  private async invitationChild(tx: Prisma.TransactionClient, email: string, expectedId?: string) {
+    const address = { equals: email, mode: "insensitive" as const };
+    const children = await tx.agentAccount.findMany({
+      where: { loginEmail: address }, take: 2,
+      select: { id: true, loginEmail: true, archivedAt: true, banned: true, health:true, loginPassword: true,
+        motherGroupId: true, familyGroupId: true, motherAccountId: true, lastTaskId: true },
+    });
+    const child = children[0];
+    if (await tx.account.findFirst({ where: { loginEmail: address }, select: { id: true } }))
+      throw new BadRequestException("不能邀请母号作为子号");
+    if (!child && !expectedId) return null;
+    if (children.length !== 1 || (expectedId && child.id !== expectedId) ||
+        child.archivedAt || child.banned || childHealth(child.health)?.blocked || !child.loginPassword || child.motherGroupId || child.familyGroupId || child.motherAccountId)
+      throw new BadRequestException(email + " 的身份、登录信息或家庭归属异常，请先核实");
+    const membership = await tx.familyMember.findFirst({
+      where: { email: address, status: { in: ["ACTIVE", "PENDING"] } }, select: { id: true },
+    });
+    const busy = child.lastTaskId && await tx.task.findFirst({
+      where: { id: child.lastTaskId, type: { in: ["ACCEPT_INVITE","AGENT_MIGRATE","AGENT_REPLACE","REPLACE_MEMBER"] },
+        status: { in: ["PENDING","RUNNING","MANUAL_REVIEW","FAILED_RETRYABLE"] } }, select: { id: true },
+    });
+    if (membership || busy) throw new BadRequestException(email + " 已入组、待接受或已有任务");
+    return { id: child.id, email: child.loginEmail };
+  }
+
+  private async existingFamilyEmails(emails: string[]) {
+    const rows = await this.prisma.familyMember.findMany({
+      where: {
+        email: { in: emails },
+        status: { in: ["ACTIVE", "PENDING"] },
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
+      select: { email: true },
+    });
+    return new Set(rows.map(row => row.email.toLowerCase()));
   }
 
   /**
@@ -461,59 +581,24 @@ export class FamilyGroupService {
     emails: string[],
     validDays: number = 30,
     inheritedExpiresAt?: Date | null,
-    source?: string
+    source?: string,
+    automatic = false
   ): Promise<{
     queued: string[];
+    autoJoin?: string[];
     rejected: string[];
     reason?: string;
   }> {
     const group = await this.findOne(groupId);
     if (!group.account) throw new NotFoundException("Account not found for family group");
 
-    // Block invitations to groups whose account subscription is suspended or expired
-    const subStatus = group.account.subscriptionStatus;
-    const subExpiresAt = group.account.subscriptionExpiresAt;
-    const isSubscriptionExpired = subExpiresAt && new Date(subExpiresAt) <= new Date();
-    if (subStatus === "SUSPENDED" || subStatus === "EXPIRED" || isSubscriptionExpired) {
-      throw new BadRequestException(
-        `Cannot invite to this group: account subscription is ${subStatus === "SUSPENDED" ? "SUSPENDED" : "EXPIRED"}`
-      );
-    }
+    const block = invitationBlock(group.status, group.account);
+    if (block) throw new BadRequestException(block);
 
     const normEmails = emails.map((e) => e.trim().toLowerCase());
     const allUniqueEmails = [...new Set(normEmails)];
 
-    // Cross-group duplicate check: filter out emails already ACTIVE/PENDING in any group
-    // Exception: members whose expiresAt has passed, or who are in groups with
-    // SUSPENDED/EXPIRED subscriptions, are allowed (renewal scenario).
-    const now = new Date();
-    const existingInAnyGroup = await this.prisma.familyMember.findMany({
-      where: {
-        email: { in: allUniqueEmails },
-        status: { in: ["ACTIVE", "PENDING"] },
-      },
-      select: {
-        email: true,
-        expiresAt: true,
-        familyGroup: {
-          select: {
-            account: { select: { subscriptionStatus: true, subscriptionExpiresAt: true } },
-          },
-        },
-      },
-    });
-    const existingEmailSet = new Set(
-      existingInAnyGroup
-        .filter((m) => {
-          if (m.expiresAt && m.expiresAt <= now) return false;
-          const subStatus = m.familyGroup?.account?.subscriptionStatus;
-          const subExpiresAt = m.familyGroup?.account?.subscriptionExpiresAt;
-          if (subStatus === "SUSPENDED" || subStatus === "EXPIRED") return false;
-          if (subExpiresAt && new Date(subExpiresAt) <= now) return false;
-          return true;
-        })
-        .map((m) => m.email)
-    );
+    const existingEmailSet = await this.existingFamilyEmails(allUniqueEmails);
     const uniqueEmails = allUniqueEmails.filter((e) => !existingEmailSet.has(e));
     const skippedActive = allUniqueEmails.filter((e) => existingEmailSet.has(e));
 
@@ -530,84 +615,44 @@ export class FamilyGroupService {
       ? new Date(inheritedExpiresAt).toISOString()
       : new Date(Date.now() + validDays * 24 * 60 * 60 * 1000).toISOString();
 
-    // Atomically check slots and reserve them using a DB transaction.
-    // This prevents two concurrent requests both seeing the same availableSlots value.
-    const reserved = await this.prisma.$transaction(async (tx) => {
-      const freshGroup = await tx.familyGroup.findUnique({
-        where: { id: groupId },
-        select: { availableSlots: true }
-      });
-
-      if (!freshGroup) return null;
-      if (freshGroup.availableSlots < uniqueEmails.length) return 0; // insufficient
-
-      // Atomically decrement availableSlots to reserve the slots
-      await tx.familyGroup.update({
-        where: { id: groupId },
-        data: { availableSlots: { decrement: uniqueEmails.length } }
-      });
-
-      return uniqueEmails.length; // slots reserved
-    });
-
-    if (reserved === null) throw new NotFoundException("Family group not found");
-    if (reserved === 0) {
-      // Re-read to get fresh count for error message
-      const current = await this.prisma.familyGroup.findUnique({
-        where: { id: groupId },
-        select: { availableSlots: true }
-      });
-      return {
-        queued: [],
-        rejected: uniqueEmails,
-        reason: `Not enough slots: ${current?.availableSlots ?? 0} available, ${uniqueEmails.length} requested`
-      };
-    }
-
-    const result = { queued: [] as string[], rejected: [] as string[] };
-    let releasedSlots = 0; // track how many slots to give back on queue failures
-
-    for (const email of uniqueEmails) {
-      let taskId: string | null = null;
-
-      try {
-        const task = await this.prisma.task.create({
-          data: {
-            type: "INVITE_MEMBER",
-            familyGroupId: groupId,
-            accountId: group.accountId,
-            source: source ?? "manual",
-            payload: JSON.stringify({ familyGroupId: groupId, accountId: group.accountId, userEmail: email, memberExpiresAt })
-          }
-        });
-        taskId = task.id;
-
-        await this.inviteQueue.add(
-          "invite-member",
-          { taskId, familyGroupId: groupId, accountId: group.accountId, userEmail: email, memberExpiresAt, ignoreCooldown: true },
-          {
-            ...JOB_DEFAULTS,
-            jobId: taskId, // use unique DB task ID — fixed dedup key caused re-invites after removal to be silently swallowed
-          }
-        );
-        result.queued.push(email);
-      } catch (queueError) {
-        if (taskId) {
-          await this.prisma.task.delete({ where: { id: taskId } }).catch(() => {});
-        }
-        result.rejected.push(email);
-        releasedSlots++;
+    // Admission and durable task creation commit together, before any queue writes.
+    const tasks=await this.prisma.$transaction(async tx=>{
+      await tx.$queryRaw`SELECT id FROM "FamilyGroup" WHERE id=${groupId} FOR UPDATE`;
+      const current=await tx.familyGroup.findUniqueOrThrow({where:{id:groupId},include:{account:true}});
+      if(invitationBlock(current.status,current.account)||(automatic && current.status!=="ACTIVE")||current.availableSlots<uniqueEmails.length) return [];
+      const batch=uniqueEmails.length>1 ? await tx.operationBatch.create({data:{title:"批量邀请成员"}}):null;
+      const created = [];
+      for (const email of uniqueEmails) {
+        const child = automatic ? null : await this.invitationChild(tx, email);
+        if (child && !current.account.loginPassword) throw new BadRequestException("母号缺少登录信息");
+        const task = await tx.task.create({ data: {
+          familyGroupId: groupId, accountId: current.accountId, batchId: batch?.id, seatEmail: email,
+          ...(child ? {
+            type: "ACCEPT_INVITE" as const, stage: "check", source: "console-family",
+            operationKey: "child-" + child.id,
+            payload: JSON.stringify({ action: "family-join", email: current.account.loginEmail,
+              childAccountId: child.id, childEmail: child.email, memberExpiresAt }),
+          } : {
+            type: "INVITE_MEMBER" as const, source: source ?? "manual",
+            payload: JSON.stringify({ familyGroupId: groupId, accountId: current.accountId, userEmail: email, memberExpiresAt }),
+          }),
+        }});
+        if (child) await tx.agentAccount.update({where:{id:child.id,banned:false,loginEmail:child.email,motherGroupId:null},data:{lastTaskId:task.id}});
+        created.push(task);
       }
+      return created;
+    }).catch(e=>{if(e.code==="P2002") return [];throw e;});
+    if(!tasks.length)return {queued:[],rejected:allUniqueEmails,reason:"空位不足、家庭组不可用或子号已有任务"};
+    const result={queued:[] as string[],autoJoin:[] as string[],rejected:skippedActive};
+    for(const task of tasks){
+      if (task.type === "ACCEPT_INVITE") {
+        await this.automationQueue?.add("family-join", { action:"family-join",taskId:task.id,accountId:task.accountId },
+          {...JOB_DEFAULTS,attempts:1,jobId:"automation-"+task.id}).catch(()=>undefined);
+        result.autoJoin.push(task.seatEmail!);
+      } else await this.inviteQueue.add("invite-member",{...JSON.parse(task.payload),taskId:task.id},
+        {...JOB_DEFAULTS,jobId:task.id}).catch(()=>undefined); // reconciliation owns a missed delivery
+      result.queued.push(task.seatEmail!);
     }
-
-    // Return any failed slots back to the pool
-    if (releasedSlots > 0) {
-      await this.prisma.familyGroup.update({
-        where: { id: groupId },
-        data: { availableSlots: { increment: releasedSlots } }
-      }).catch(() => {});
-    }
-
     return result;
   }
 
@@ -735,38 +780,7 @@ export class FamilyGroupService {
   }> {
     const normEmails = [...new Set(emails.map((e) => e.trim().toLowerCase()))];
 
-    // R3-C: filter out emails that already have an ACTIVE member record in any group
-    // to avoid double-inviting existing members.
-    // Exception: members whose expiresAt has passed, or who are in groups with
-    // SUSPENDED/EXPIRED subscriptions, are allowed (renewal scenario).
-    const now = new Date();
-    const existingMembers = await this.prisma.familyMember.findMany({
-      where: { email: { in: normEmails }, status: { in: ["ACTIVE", "PENDING"] } },
-      select: {
-        email: true,
-        expiresAt: true,
-        familyGroup: {
-          select: {
-            account: { select: { subscriptionStatus: true, subscriptionExpiresAt: true } },
-          },
-        },
-      },
-    });
-    // Only block members who are truly active (not expired, not in suspended/expired groups)
-    const existingEmails = new Set(
-      existingMembers
-        .filter((m) => {
-          // Allow re-invite if member's own subscription has expired
-          if (m.expiresAt && m.expiresAt <= now) return false;
-          // Allow re-invite if the group's account subscription is suspended or expired
-          const subStatus = m.familyGroup?.account?.subscriptionStatus;
-          const subExpiresAt = m.familyGroup?.account?.subscriptionExpiresAt;
-          if (subStatus === "SUSPENDED" || subStatus === "EXPIRED") return false;
-          if (subExpiresAt && new Date(subExpiresAt) <= now) return false;
-          return true; // truly active — block
-        })
-        .map((m) => m.email)
-    );
+    const existingEmails = await this.existingFamilyEmails(normEmails);
     const alreadyActive = normEmails.filter((e) => existingEmails.has(e));
     const freshEmails = normEmails.filter((e) => !existingEmails.has(e));
 
@@ -779,23 +793,16 @@ export class FamilyGroupService {
       };
     }
 
-    // Fetch all available groups with remaining slots, ordered earliest-first
-    // Exclude accounts with SUSPENDED/EXPIRED subscription status or expired subscriptionExpiresAt
     const availableGroups = await this.prisma.familyGroup.findMany({
-      where: {
-        status: "ACTIVE",
-        availableSlots: { gt: 0 },
-        account: {
-          status: "HEALTHY",
-          subscriptionStatus: { notIn: ["SUSPENDED", "EXPIRED"] },
-          OR: [
-            { subscriptionExpiresAt: null },
-            { subscriptionExpiresAt: { gt: now } },
-          ],
-        },
-      },
-      select: { id: true, accountId: true, availableSlots: true },
+      where: automaticFamilyWhere,
+      select: { id: true, accountId: true, availableSlots: true, createdAt: true, account: { select: { subscriptionPlan: true } } },
       orderBy: { createdAt: "asc" }
+    });
+    availableGroups.sort((a, b) => {
+      const aUltra = a.account?.subscriptionPlan && /ultra/i.test(a.account.subscriptionPlan) ? 1 : 0;
+      const bUltra = b.account?.subscriptionPlan && /ultra/i.test(b.account.subscriptionPlan) ? 1 : 0;
+      if (bUltra !== aUltra) return bUltra - aUltra;
+      return a.createdAt.getTime() - b.createdAt.getTime();
     });
 
     const totalSlots = availableGroups.reduce((sum, g) => sum + g.availableSlots, 0);
@@ -816,7 +823,7 @@ export class FamilyGroupService {
       if (remaining.length === 0) break;
 
       const chunk = remaining.splice(0, group.availableSlots);
-      const partial = await this.bulkInvite(group.id, chunk, validDays, inheritedExpiresAt);
+      const partial = await this.bulkInvite(group.id, chunk, validDays, inheritedExpiresAt, undefined, true);
 
       if (partial.queued.length > 0) {
         allocated.push({ groupId: group.id, accountId: group.accountId, queued: partial.queued });
@@ -857,9 +864,15 @@ export class FamilyGroupService {
           ],
         },
       },
-      select: { id: true },
+      select: { id: true, createdAt: true, account: { select: { subscriptionPlan: true } } },
       orderBy: [{ createdAt: "asc" }],
-      take: 1,
+    });
+
+    groups.sort((a, b) => {
+      const aUltra = a.account?.subscriptionPlan && /ultra/i.test(a.account.subscriptionPlan) ? 1 : 0;
+      const bUltra = b.account?.subscriptionPlan && /ultra/i.test(b.account.subscriptionPlan) ? 1 : 0;
+      if (bUltra !== aUltra) return bUltra - aUltra;
+      return a.createdAt.getTime() - b.createdAt.getTime();
     });
 
     return groups[0]?.id ?? null;
@@ -927,7 +940,7 @@ export class FamilyGroupService {
     // Fallback: case-insensitive lookup for records stored with mixed-case email
     if (members.length === 0) {
       const rows = await this.prisma.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT id FROM FamilyMember WHERE LOWER(email) = ? ORDER BY createdAt DESC`,
+        bindSql(`SELECT id FROM "FamilyMember" WHERE LOWER(email) = ? ORDER BY "createdAt" DESC`),
         normalizedEmail
       );
       if (rows.length > 0) {
@@ -968,7 +981,7 @@ export class FamilyGroupService {
       // Fallback: case-insensitive order lookup
       if (!order && fg) {
         const orderRows = await this.prisma.$queryRawUnsafe<{ id: string }[]>(
-          `SELECT id FROM "Order" WHERE LOWER(userEmail) = ? AND familyGroupId = ? ORDER BY createdAt DESC LIMIT 1`,
+          bindSql(`SELECT id FROM "Order" WHERE LOWER("userEmail") = ? AND "familyGroupId" = ? ORDER BY "createdAt" DESC LIMIT 1`),
           normalizedEmail,
           fg.id
         );
@@ -1040,7 +1053,7 @@ export class FamilyGroupService {
     // Fallback: case-insensitive order lookup for legacy/mixed-case records
     if (!order) {
       const rows = await this.prisma.$queryRawUnsafe<{ id: string }[]>(
-        `SELECT id FROM "Order" WHERE LOWER(userEmail) = ? ORDER BY createdAt DESC LIMIT 1`,
+        bindSql(`SELECT id FROM "Order" WHERE LOWER("userEmail") = ? ORDER BY "createdAt" DESC LIMIT 1`),
         normalizedEmail
       );
       if (rows.length > 0) {
@@ -1094,35 +1107,6 @@ export class FamilyGroupService {
     };
   }
 
-  /**
-   * Toggle auto-assign for a family group.
-   * ACTIVE → MANUAL_ONLY (skipped by all auto-assign paths)
-   * MANUAL_ONLY → ACTIVE (re-enables auto-assign)
-   * DISABLED → throws 400 (cannot toggle a fully disabled group)
-   */
-  async toggleAutoAssign(groupId: string): Promise<{ id: string; status: string }> {
-    const group = await this.prisma.familyGroup.findUnique({
-      where: { id: groupId },
-      select: { id: true, status: true }
-    });
-
-    if (!group) throw new NotFoundException("Family group not found");
-
-    if (group.status === "DISABLED") {
-      throw new BadRequestException("Cannot toggle auto-assign on a DISABLED group");
-    }
-
-    const nextStatus = group.status === "ACTIVE" ? "MANUAL_ONLY" : "ACTIVE";
-
-    const updated = await this.prisma.familyGroup.update({
-      where: { id: groupId },
-      data: { status: nextStatus },
-      select: { id: true, status: true }
-    });
-
-    return updated;
-  }
-
   private async attachAccounts<T extends Pick<FamilyGroup, "accountId">>(groups: T[]) {
     if (!groups.length) {
       return groups.map((group) => ({ ...group, account: null }));
@@ -1135,6 +1119,7 @@ export class FamilyGroupService {
         id: true,
         name: true,
         loginEmail: true,
+        status: true,
         syncError: true,
         subscriptionExpiresAt: true,
         subscriptionStatus: true,
@@ -1159,7 +1144,8 @@ export class FamilyGroupService {
   async replaceMember(
     groupId: string,
     targetMemberEmail: string,
-    newUserEmail: string
+    newUserEmail: string,
+    childId?: string,orderId?:string
   ) {
     // Normalize emails to lowercase — Gmail is case-insensitive
     targetMemberEmail = targetMemberEmail.trim().toLowerCase();
@@ -1190,6 +1176,12 @@ export class FamilyGroupService {
 
     // Atomic: check member + guard duplicate task + create task in one transaction
     const result = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "FamilyGroup" WHERE id=${groupId} FOR UPDATE`;
+      const current = await tx.familyGroup.findUniqueOrThrow({where:{id:groupId},include:{account:true}});
+      const child = orderId ? null : await this.invitationChild(tx,newUserEmail,childId);
+      if (child && (invitationBlock(current.status,current.account) || !current.account.loginPassword ||
+          current.accountId !== group.accountId || !current.lastSyncedAt))
+        throw new BadRequestException("母号状态异常，请先检查并同步");
       // Verify target member exists and is in a removable state
       const member = await tx.familyMember.findFirst({
         where: {
@@ -1218,7 +1210,7 @@ export class FamilyGroupService {
 
       const task = await tx.task.create({
         data: {
-          type: TASK_TYPES.replaceMember,
+          type: TASK_TYPES.replaceMember,orderId,source:child ? "console-family" : "manual",stage:"check",seatEmail:newUserEmail,replacesEmail:targetMemberEmail,operationKey:removalKey(group.id,targetMemberEmail),
           familyGroupId: group.id,
           accountId: group.accountId,
           payload: JSON.stringify({
@@ -1226,11 +1218,13 @@ export class FamilyGroupService {
             accountId: group.accountId,
             targetMemberEmail,
             newUserEmail,
-            reason: "ADMIN_REPLACE"
+            ...(child ? { childAccountId:child.id, motherEmail:current.account.loginEmail } : {}),
+            reason: "ADMIN_REPLACE",memberId:member.id,originalMemberStatus:member.status,action:"admin-replace"
           })
         }
       });
 
+      if (child) await tx.agentAccount.update({where:{id:child.id,banned:false,loginEmail:child.email,motherGroupId:null},data:{lastTaskId:task.id}});
       return { task, memberId: member.id };
     });
 
@@ -1246,170 +1240,9 @@ export class FamilyGroupService {
       );
     }
 
-    try {
-      await this.replaceQueue.add(
-        "replace-member",
-        {
-          taskId: result.task.id,
-          familyGroupId: group.id,
-          accountId: group.accountId,
-          targetMemberEmail,
-          newUserEmail
-        },
-        { ...JOB_DEFAULTS, jobId: result.task.id }
-      );
-    } catch (queueError) {
-      // Queue add failed — clean up orphaned task
-      await this.prisma.task.delete({ where: { id: result.task.id } }).catch(() => {});
-      throw queueError;
-    }
-
+    await this.replaceQueue.add("replace-member",{...JSON.parse(result.task.payload),taskId:result.task.id},
+      {...JOB_DEFAULTS,attempts:1,jobId:result.task.id}).catch(()=>undefined);
     return { queued: true, taskId: result.task.id };
-  }
-
-  /**
-   * Migrate a member: directly delete from current group in DB (no browser removal),
-   * then auto-invite to a different group with available slots.
-   *
-   * Steps:
-   * 1. Mark the member as REMOVED in the source group and reclaim the slot
-   * 2. Use crossBulkInvite to find an available group and enqueue an invite task
-   * 3. Return the invite task details for frontend polling
-   */
-  async migrateMember(
-    groupId: string,
-    memberEmail: string,
-    validDays: number = 30
-  ): Promise<{
-    removedFromGroupId: string;
-    removedFromGroupName: string;
-    inviteResult: {
-      targetGroupId: string;
-      targetGroupName: string;
-      taskId: string;
-    } | null;
-    error?: string;
-  }> {
-    memberEmail = memberEmail.trim().toLowerCase();
-
-    // 1. Validate source group
-    const sourceGroup = await this.prisma.familyGroup.findUnique({
-      where: { id: groupId },
-      select: { id: true, groupName: true, accountId: true },
-    });
-    if (!sourceGroup) throw new NotFoundException("Source family group not found");
-
-    // 2. Find the member in the source group
-    const member = await this.prisma.familyMember.findFirst({
-      where: {
-        familyGroupId: groupId,
-        email: memberEmail,
-        status: { in: ["ACTIVE", "PENDING"] },
-      },
-    });
-    if (!member) {
-      throw new BadRequestException(
-        `Member ${memberEmail} not found in group or already removed`
-      );
-    }
-
-    // 3. Directly remove from DB: mark as REMOVED, reclaim slot, decrement member count
-    await this.prisma.$transaction(async (tx) => {
-      await tx.familyMember.update({
-        where: { id: member.id },
-        data: { status: "REMOVED", removedAt: new Date() },
-      });
-
-      await tx.familyGroup.update({
-        where: { id: groupId },
-        data: {
-          availableSlots: { increment: 1 },
-          memberCount: { decrement: 1 },
-        },
-      });
-    });
-
-    // 4. Use crossBulkInvite to auto-find a group and enqueue invite
-    //    This reuses existing logic: finds ACTIVE groups, excludes the source group's account
-    //    if it's suspended, reserves slots atomically, etc.
-    const inviteResult = await this.crossBulkInvite([memberEmail], validDays, member.expiresAt);
-
-    // Extract the invite target info
-    if (inviteResult.allocated.length > 0) {
-      const alloc = inviteResult.allocated[0];
-
-      // Look up the target group name
-      const targetGroup = await this.prisma.familyGroup.findUnique({
-        where: { id: alloc.groupId },
-        select: { groupName: true },
-      });
-
-      // Find the task that was just created for this invite
-      const task = await this.prisma.task.findFirst({
-        where: {
-          type: "INVITE_MEMBER",
-          familyGroupId: alloc.groupId,
-          payload: { contains: memberEmail },
-        },
-        orderBy: { createdAt: "desc" },
-        select: { id: true },
-      });
-
-      if (task) {
-        // Create a tracking TransferBatch so this migration is counted in stats
-        const batch = await this.prisma.transferBatch.create({
-          data: {
-            sourceGroupId: groupId,
-            targetGroupId: alloc.groupId,
-            memberEmails: JSON.stringify([memberEmail]),
-            totalMembers: 1,
-            phase: "COMPLETED",
-            removedCount: 1,
-            invitedCount: 1,
-          },
-        });
-
-        // Link the task to the batch so it's excluded from "Console Invites"
-        await this.prisma.task.update({
-          where: { id: task.id },
-          data: { transferBatchId: batch.id },
-        });
-      }
-
-      return {
-        removedFromGroupId: groupId,
-        removedFromGroupName: sourceGroup.groupName,
-        inviteResult: {
-          targetGroupId: alloc.groupId,
-          targetGroupName: targetGroup?.groupName ?? alloc.groupId,
-          taskId: task?.id ?? "",
-        },
-      };
-    }
-
-    // No slots available — ROLLBACK: restore member to original state
-    // Without rollback, member would be orphaned (REMOVED but not re-invited),
-    // causing self-service to show "removed" on next check.
-    await this.prisma.$transaction(async (tx) => {
-      await tx.familyMember.update({
-        where: { id: member.id },
-        data: { status: member.status, removedAt: null },
-      });
-      await tx.familyGroup.update({
-        where: { id: groupId },
-        data: {
-          availableSlots: { decrement: 1 },
-          memberCount: { increment: 1 },
-        },
-      });
-    });
-
-    return {
-      removedFromGroupId: groupId,
-      removedFromGroupName: sourceGroup.groupName,
-      inviteResult: null,
-      error: inviteResult.reason ?? "No available family group with open slots",
-    };
   }
 
   // ========== Transfer Batch ==========
@@ -1445,7 +1278,7 @@ export class FamilyGroupService {
 
     const targetGroup = await this.prisma.familyGroup.findUnique({
       where: { id: targetGroupId },
-      include: { account: { select: { id: true } } },
+      include: { account: { select: { id: true,loginEmail:true } } },
     });
     if (!targetGroup) throw new NotFoundException("Target group not found");
     if (!targetGroup.account) throw new NotFoundException("Target group has no account");
@@ -1487,81 +1320,23 @@ export class FamilyGroupService {
       );
     }
 
-    // Create TransferBatch record
-    const batch = await this.prisma.transferBatch.create({
-      data: {
-        sourceGroupId,
-        targetGroupId,
-        memberEmails: JSON.stringify(emails),
-        totalMembers: emails.length,
-        phase: "REMOVING",
-      },
+    const {batch,tasks}=await this.prisma.$transaction(async tx=>{
+      const members=await tx.familyMember.findMany({where:{familyGroupId:sourceGroupId,status:"ACTIVE",email:{in:emails}}});
+      if(members.length!==emails.length || members.some(m=>/owner|manager|管理员|管理員/i.test(m.role)||m.email===sourceGroup.account.loginEmail||m.email.endsWith("@gaia.unknown"))) throw new BadRequestException("原组成员身份已变化");
+      if(await tx.familyMember.count({where:{familyGroupId:targetGroupId,email:{in:emails},status:{not:"REMOVED"}}})) throw new BadRequestException("目标组已有成员或邀请");
+      const batch=await tx.transferBatch.create({data:{sourceGroupId,targetGroupId,memberEmails:JSON.stringify(emails),totalMembers:emails.length}});
+      await tx.operationBatch.create({data:{id:batch.id,title:"迁移并邀请 "+emails.length+" 位成员"}});
+      const tasks=[];
+      for(const member of members){
+        const email=member.email;
+        tasks.push(await tx.task.create({data:{type:"AGENT_MIGRATE",source:"transfer",batchId:batch.id,transferBatchId:batch.id,stage:"check",seatEmail:email,accountId:targetGroup.account.id,familyGroupId:targetGroupId,operationKey:removalKey(sourceGroupId,email),
+          payload:JSON.stringify({action:"agent-migrate",inviteOnly:true,oldGroupId:sourceGroupId,newGroupId:targetGroupId,oldMotherEmail:sourceGroup.account.loginEmail,newMotherEmail:targetGroup.account.loginEmail,memberId:member.id,originalMemberStatus:"ACTIVE",childEmail:email,targetMemberEmail:email,newUserEmail:email})
+        }}));
+      }
+      return {batch,tasks};
     });
-
-    // Create remove tasks with transferBatchId
-    const removeTaskIds: string[] = [];
-
-    for (const email of emails) {
-      // Optimistic lock: mark member PENDING
-      const member = await this.prisma.familyMember.findFirst({
-        where: { familyGroupId: sourceGroupId, email, status: { in: ["ACTIVE", "PENDING"] } },
-      });
-
-      const task = await this.prisma.task.create({
-        data: {
-          type: "REMOVE_MEMBER",
-          familyGroupId: sourceGroupId,
-          accountId: sourceGroup.account.id,
-          transferBatchId: batch.id,
-          payload: JSON.stringify({
-            familyGroupId: sourceGroupId,
-            accountId: sourceGroup.account.id,
-            memberEmail: email,
-          }),
-        },
-      });
-
-      // Mark member as PENDING to prevent duplicate operations
-      if (member && member.status === "ACTIVE") {
-        await this.prisma.familyMember.update({
-          where: { id: member.id },
-          data: { status: "PENDING" },
-        }).catch(() => {});
-      }
-
-      try {
-        await this.removeQueue.add(
-          "remove-member",
-          {
-            taskId: task.id,
-            familyGroupId: sourceGroupId,
-            accountId: sourceGroup.account.id,
-            memberEmail: email,
-          },
-          {
-            ...JOB_DEFAULTS,
-            jobId: `transfer-remove:${batch.id}:${email}`,
-          }
-        );
-        removeTaskIds.push(task.id);
-      } catch {
-        // Rollback: delete task, restore member status
-        await this.prisma.task.delete({ where: { id: task.id } }).catch(() => {});
-        if (member) {
-          await this.prisma.familyMember.update({
-            where: { id: member.id },
-            data: { status: "ACTIVE" },
-          }).catch(() => {});
-        }
-      }
-    }
-
-    if (removeTaskIds.length === 0) {
-      // All queue adds failed — clean up batch
-      await this.prisma.transferBatch.delete({ where: { id: batch.id } }).catch(() => {});
-      throw new BadRequestException("Failed to enqueue any remove tasks");
-    }
-
+    const removeTaskIds=tasks.map(t=>t.id);
+    for(const task of tasks) await this.automationQueue?.add("agent-migrate",{action:"agent-migrate",taskId:task.id,accountId:task.accountId,familyGroupId:targetGroupId},{...JOB_DEFAULTS,attempts:1,jobId:task.id}).catch(()=>undefined);
     return {
       batchId: batch.id,
       phase: "REMOVING",
@@ -1581,7 +1356,7 @@ export class FamilyGroupService {
         sourceGroup: { select: { id: true, groupName: true } },
         targetGroup: { select: { id: true, groupName: true } },
         tasks: {
-          select: { id: true, type: true, status: true, payload: true, createdAt: true },
+          select: { id: true, type: true, status: true, stage:true, payload: true, createdAt: true },
           orderBy: { createdAt: "asc" },
         },
       },
@@ -1597,6 +1372,13 @@ export class FamilyGroupService {
       catch { return {}; }
     };
 
+    for(const t of batch.tasks.slice()){
+      if(t.type!=="AGENT_MIGRATE")continue;
+      const email=safeParsePayload(t.payload).childEmail;
+      const removed=["invite","commit","done"].includes(t.stage??"");
+      batch.tasks.push({...t,type:"REMOVE_MEMBER",status:removed?"SUCCESS":t.status,payload:JSON.stringify({memberEmail:email})});
+      batch.tasks.push({...t,type:"INVITE_MEMBER",status:removed?t.status:(["CANCELLED","MANUAL_REVIEW","FAILED_FINAL"].includes(t.status)?t.status:"PENDING"),payload:JSON.stringify({userEmail:email})});
+    }
     const memberDetails = emails.map(email => {
       const removeTask = batch.tasks.find(
         t => t.type === "REMOVE_MEMBER" && safeParsePayload(t.payload).memberEmail === email

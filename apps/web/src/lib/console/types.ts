@@ -12,10 +12,43 @@ export type AuthSession = {
   user: SessionUser;
 };
 
+export type TaskRef = {
+  id: string;
+  type: string;
+  status: string;
+  stage?: string | null;
+  seatEmail?: string | null;
+  account?: { loginEmail: string } | null;
+  createdAt: string;
+};
+
+export type BoundChild = {
+  memberId: string;
+  groupId: string;
+  childId: string | null;
+  email: string;
+  memberStatus: string;
+  joinedAt?: string | null;
+  hasToken: boolean;
+  banned: boolean;
+  archived: boolean;
+  health?: AccountSummary["health"];
+};
+
 export type AccountSummary = {
+  recentActiveTasks?: TaskRef[];
+  familySummary?: {
+    groupId: string | null;
+    groupName: string | null;
+    availableSlots: number;
+    pendingInviteCount: number;
+    lastSyncedAt: string | null;
+    children: BoundChild[];
+  };
   id: string;
   name: string;
   loginEmail: string;
+  archivedAt?: string | null;
   adspowerProfileId: string;
   status: string;
   syncError?: string | null;
@@ -23,6 +56,16 @@ export type AccountSummary = {
   dailyOperationCount: number;
   dailyOperationLimit: number;
   hasTotpSecret: boolean;
+  hasToken?: boolean;
+  health?: {
+    google: string;
+    antigravity: string;
+    checkedAt: string;
+    reason?: string;
+    blocked: boolean;
+    paidTier?: string;
+    currentTier?: string | null;
+  } | null;
   loginPassword?: string | null;
   totpSecret?: string | null;
   notes?: string | null;
@@ -30,6 +73,7 @@ export type AccountSummary = {
   lastHealthCheckAt?: string | null;
   subscriptionExpiresAt?: string | null;
   subscriptionStatus?: string | null;
+  subscriptionPlan?: string | null;
   createdAt: string;
   updatedAt: string;
   _count?: {
@@ -39,6 +83,13 @@ export type AccountSummary = {
 };
 
 export type FamilyGroupSummary = {
+  frequentMother?: boolean;
+  rosterState?: "unknown" | "occupied" | "empty";
+  childCount?: number;
+  childIssues?: {email:string;issue:string}[];
+  pendingChildCount?: number;
+  unmanagedChildCount?: number;
+  childEmails?: string[];
   id: string;
   groupName: string;
   maxMembers: number;
@@ -57,6 +108,7 @@ export type FamilyGroupSummary = {
     id: string;
     name: string;
     loginEmail: string;
+    archivedAt?: string | null;
     status?: string;
     syncError?: string | null;
     notes?: string | null;
@@ -64,6 +116,17 @@ export type FamilyGroupSummary = {
     subscriptionStatus?: string | null;
     subscriptionStatusUpdatedAt?: string | null;
     subscriptionPlan?: string | null;
+    createdAt?: string;
+    hasToken?: boolean;
+    health?: {
+      google: string;
+      antigravity: string;
+      checkedAt: string;
+      reason?: string;
+      blocked: boolean;
+      paidTier?: string;
+      currentTier?: string | null;
+    } | null;
   };
   _count?: {
     members: number;
@@ -101,7 +164,61 @@ export type OrderSummary = {
   }>;
 };
 
+export type MotherInfo = Pick<AccountSummary, "id" | "loginEmail" | "health" | "subscriptionPlan" | "subscriptionStatus" | "subscriptionExpiresAt" | "archivedAt">;
+
+export type TaskLog = {
+  id?: string | number;
+  level: string;
+  createdAt: string;
+  message: string;
+  extra?: { profileId?: string; retained?: boolean; stage?: string; attempt?: number } | null;
+};
+
+export type TaskExecution = {
+  attempt: number;
+  workerId?: string | null;
+  status: string;
+  startedAt: string;
+  finishedAt?: string | null;
+  steps: { id: number; stage: string; startedAt: string; finishedAt: string | null }[];
+};
+
 export type TaskSummary = {
+  workerId?: string | null;
+  seatEmail?: string | null;
+  replacesEmail?: string | null;
+  latestLog?: TaskLog | null;
+  logs?: TaskLog[];
+  executions?: TaskExecution[];
+  linkedTasks?: TaskRef[];
+  motherSnapshot?: MotherInfo & {
+    archived: boolean;
+    group?: {
+      id: string;
+      groupName: string;
+      availableSlots: number;
+      pendingInviteCount: number;
+      members: { id: string; email: string; status: string }[];
+    } | null;
+  } | null;
+  childSnapshots?: {
+    id: string | null;
+    loginEmail: string;
+    hasToken: boolean;
+    archived: boolean;
+    banned: boolean;
+    health: AccountSummary["health"];
+    autoCheckNote?: string | null;
+    membershipStatus?: string | null;
+    motherEmail?: string | null;
+  }[];
+  source?: string;
+  stage?:string|null;
+  batchId?:string|null;
+  batch?:{title:string;paused:boolean}|null;
+  retryAt?:string|null;
+  attempt?:number;
+  cancelRequested?:boolean;
   id: string;
   type: string;
   status: string;
@@ -124,6 +241,7 @@ export type TaskSummary = {
     groupName: string;
   } | null;
   account?: {
+    loginEmail?:string;
     id: string;
     name: string;
   } | null;

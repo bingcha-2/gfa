@@ -8,6 +8,7 @@
 import { Body, Controller, Delete, Get, Param, Post, Query, Logger } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import { Public } from "../../shared/auth/public.decorator";
+import { Roles } from "../../shared/auth/roles.decorator";
 import { AutomationService } from "./automation.service";
 import { StartAutomationDto, BatchOAuthDto, ConsoleStartDto, RepairAutomationDto } from "./dto/automation.dto";
 
@@ -57,7 +58,7 @@ export class AutomationController {
    * Body: { email?, accountId?, profileId?, keepBrowserOpenOnChallenge? }
    */
   @Post("repair")
-  @Public()
+  @Roles("ADMIN", "OPERATIONS")
   @Throttle({ default: { ttl: 60000, limit: 300 } })
   async repair(@Body() dto: RepairAutomationDto) {
     return this.automationService.repairFromStoredCredentials(dto);

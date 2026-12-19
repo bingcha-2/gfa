@@ -1,3 +1,6 @@
+import { loginMother } from "../mother-login";
+import {scanPageForMemberGaiaId} from "../invite-proof";
+import { bindSql } from "@gfa/shared";
 /**
  * Replace member processor.
  *
@@ -116,7 +119,7 @@ export async function processReplace(
     }
 
     // Acquire profile + open AdsPower browser (retries other profiles on failure)
-    const acquired = await pool.acquireAndOpen(workerId, accountId, adspower);
+    const acquired = await pool.acquireAndOpen(workerId, accountId, adspower, {motherEmail: account.loginEmail});
     profileId = acquired.profileId;
     stopHeartbeat = pool.startHeartbeat(profileId, accountId, workerId);
     await logger.log("INFO", `Replacing ${targetMemberEmail} → ${newUserEmail}`, {
@@ -125,10 +128,10 @@ export async function processReplace(
 
     await logger.updateStatus("RUNNING");
 
-    const page = await browser.connect(acquired.debugUrl);
+    const page = await browser.connect(acquired.debugUrl, acquired.retained);
 
     // Gmail auto-login
-    const loginResult = await gmailLogin(page, account, logger);
+    const loginResult = await (acquired.retained ? loginMother : gmailLogin)(page, account, logger);
     if (!loginResult.success) {
       // Record failure before handleLoginResult throws
       // handleLoginResult will also record, but we want to ensure it happens
@@ -401,6 +404,7 @@ export async function processReplace(
         `(preRemove=${preRemoveCardCount ?? 'N/A'}, skipRemove=${skipRemove})`
       );
 
+      await logger.checkCancelled();
       await inviteMemberOnPage(page, newUserEmail, logger, preInviteCardCount);
 
       // --- Verify invite by checking new member appears on family page ---
@@ -440,7 +444,7 @@ export async function processReplace(
       // If exact-case didn't match, try case-insensitive via raw query
       if (updated.count === 0) {
         await tx.$executeRawUnsafe(
-          `UPDATE FamilyMember SET status = 'REMOVED', removedAt = datetime('now'), updatedAt = datetime('now') WHERE familyGroupId = ? AND LOWER(email) = LOWER(?)`,
+          bindSql(`UPDATE "FamilyMember" SET status = 'REMOVED', "removedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP WHERE "familyGroupId" = ? AND LOWER(email) = LOWER(?)`),
           familyGroupId,
           targetMemberEmail
         );
@@ -509,6 +513,13 @@ export async function processReplace(
     }
 
 
+    // Post-task sync: full scrape to reconcile DB with actual page state.
+    const synced = await postTaskSync(page, prisma, familyGroupId, account.loginEmail ?? "", logger);
+    const roster = synced ? await prisma.familyMember.findMany({where:{familyGroupId,status:{in:["ACTIVE","PENDING"]}},select:{email:true}}) : [];
+    if (!synced || !newMemberGaiaId || roster.some(m=>m.email===targetMemberEmail) || !roster.some(m=>m.email===newUserEmail)) {
+      await logger.updateStatus("MANUAL_REVIEW",{code:"REPLACE_UNCONFIRMED",message:"更换结果未核实，请检查新旧成员"});
+      return;
+    }
     await logger.updateStatus("REPLACED_AND_INVITE_SENT");
 
     if (orderId) {
@@ -526,14 +537,6 @@ export async function processReplace(
         logger.log("WARN", `Failed to update SwapRecord: ${err instanceof Error ? err.message : String(err)}`);
       });
     }
-
-    // Post-task sync: full scrape to reconcile DB with actual page state.
-    // skipPlaceholders=true prevents creating @gaia.unknown records for the
-    // just-invited member (whose email may not be visible on the page yet).
-    await postTaskSync(page, prisma, familyGroupId, account.loginEmail ?? "", logger, {
-      justInvitedEmail: newUserEmail,
-      skipPlaceholders: true,
-    });
 
     await logger.log("INFO", "Replace completed successfully");
   } catch (error) {
@@ -813,7 +816,7 @@ export async function processReplace(
     stopHeartbeat?.();
     await browser.disconnect().catch(() => { });
     if (profileId) {
-      await adspower.closeProfile(profileId).catch(() => { });
+      await pool.closeOwned(profileId,workerId,adspower).catch(() => { });
       await pool.release(profileId, workerId).catch(() => { });
     }
     await pool.releaseAccount(accountId, workerId).catch(() => { });
@@ -1007,6 +1010,7 @@ async function removeMemberOnPage(
     throw new Error(`Cannot find remove/cancel button for member ${email}`);
   }
 
+  await logger.checkCancelled();
   await removeButton.first().click();
   await logger.log("INFO", `Clicked remove/cancel for ${email}`);
 
@@ -1782,67 +1786,4 @@ async function inviteMemberOnPage(
 
   // outcome === "success"
   await logger.log("INFO", `[replace] Invite result: SUCCESS (result page confirmed) for ${email}`);
-}
-
-
-/**
- * Scan the family details page for a member card matching the given email.
- * Returns the gaiaId extracted from the card's href, or undefined.
- */
-async function scanPageForMemberGaiaId(
-  page: import("playwright").Page,
-  email: string,
-  prisma: PrismaClient,
-  familyGroupId: string
-): Promise<string | undefined> {
-  const result = await page.evaluate((targetEmail: string) => {
-    const links = document.querySelectorAll('a[href*="family/member/"]');
-    const lowerTarget = targetEmail.toLowerCase();
-    for (const link of Array.from(links)) {
-      const card = link.closest("li") ?? link.parentElement;
-      const cardText = card?.textContent?.toLowerCase() ?? "";
-      if (cardText.includes(lowerTarget)) {
-        const href = link.getAttribute("href") ?? "";
-        const match =
-          href.match(/\/g\/(\d+)/) ??
-          href.match(/\/member\/i\/([-\d]+)/) ??
-          href.match(/\/member\/([-\d]+)/);
-        return match?.[1] ?? null;
-      }
-    }
-    return null;
-  }, email);
-
-  if (result) return result;
-
-  // Fallback: If Google hid the email text entirely, look for any new GAIA ID on the page 
-  // that we don't already know about in the DB.
-  const allIds = await page.evaluate(() => {
-    const links = document.querySelectorAll('a[href*="family/member/"]');
-    const ids: string[] = [];
-    for (const link of Array.from(links)) {
-      const href = link.getAttribute("href") ?? "";
-      const match =
-        href.match(/\/g\/(\d+)/) ??
-        href.match(/\/member\/i\/([-\d]+)/) ??
-        href.match(/\/member\/([-\d]+)/);
-      if (match?.[1]) ids.push(match[1]);
-    }
-    return ids;
-  });
-
-  if (allIds.length > 0) {
-    const existing = await prisma.familyMember.findMany({
-      where: { familyGroupId, googleMemberId: { in: allIds } },
-      select: { googleMemberId: true }
-    });
-    const existingSet = new Set(existing.map(e => e.googleMemberId!));
-    const newIds = allIds.filter(id => !existingSet.has(id));
-    if (newIds.length > 0) {
-      // Pick the first new ID, assuming this is the one we just invited
-      return newIds[0];
-    }
-  }
-
-  return undefined;
 }

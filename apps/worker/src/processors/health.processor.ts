@@ -1,3 +1,4 @@
+import { loginMother } from "../mother-login";
 /**
  * Health check processor.
  *
@@ -68,16 +69,16 @@ export async function processHealth(
     }
 
     // Acquire profile + open AdsPower browser (retries other profiles on failure)
-    const acquired = await pool.acquireAndOpen(workerId, accountId, adspower);
+    const acquired = await pool.acquireAndOpen(workerId, accountId, adspower, {motherEmail: account.loginEmail});
     profileId = acquired.profileId;
     stopHeartbeat = pool.startHeartbeat(profileId, accountId, workerId);
     await logger.log("INFO", `Health check for account ${account.name}`, { profileId });
 
     await logger.updateStatus("RUNNING");
-    const page = await browser.connect(acquired.debugUrl);
+    const page = await browser.connect(acquired.debugUrl, acquired.retained);
 
     // Attempt Gmail auto-login to verify account health
-    const loginResult = await gmailLogin(page, account, logger);
+    const loginResult = await (acquired.retained ? loginMother : gmailLogin)(page, account, logger);
     if (!loginResult.success) {
       const handled = await handleLoginResult(loginResult, {
         job, pool, prisma, logger,
@@ -100,16 +101,19 @@ export async function processHealth(
     await logger.log("INFO", `Health status: ${healthStatus}`, { currentUrl });
 
     // Attempt to scrape subscription info from Google One page (non-fatal)
-    let subUpdate: { subscriptionExpiresAt?: Date | null; subscriptionStatus?: string; subscriptionPlan?: string | null; syncError?: string | null } = {};
+    let subUpdate: { subscriptionExpiresAt?: Date | null; subscriptionStatus?: string; subscriptionPlan?: string | null } = {};
     if (healthStatus === "HEALTHY") {
       const subInfo = await scrapeSubscriptionInfo(page).catch(() => null);
-      if (subInfo) {
+      if (subInfo?.status === null && subInfo.planName) {
+        subUpdate = { subscriptionPlan: subInfo.planName };
+        await logger.log("INFO", `识别到套餐 ${subInfo.planName}，未读取到日期，保留原账单状态`);
+      } else if (subInfo?.status) {
         let finalExpiresAt = subInfo.expiresAt;
         let finalStatus = subInfo.status;
 
         // When SUSPENDED and scrape returns no expiresAt, preserve the DB's existing value.
         // If the preserved date has already passed, re-classify as EXPIRED.
-        if (subInfo.status === "SUSPENDED" && !subInfo.expiresAt) {
+        if (subInfo.status === "SUSPENDED" && subInfo.planName !== "免费版 15 GB" && !subInfo.expiresAt) {
           const currentAccount = await prisma.account.findUnique({
             where: { id: accountId },
             select: { subscriptionExpiresAt: true },
@@ -126,7 +130,6 @@ export async function processHealth(
           subscriptionExpiresAt: finalExpiresAt,
           subscriptionStatus: finalStatus,
           subscriptionPlan: subInfo.planName,
-          syncError: finalStatus === "SUSPENDED" ? "SUBSCRIPTION_SUSPENDED" : null,
         };
         await logger.log("INFO", `Subscription: ${finalStatus}, plan: ${subInfo.planName ?? "unknown"}, expires: ${finalExpiresAt?.toISOString() ?? "unknown"}`);
       } else {
@@ -134,35 +137,16 @@ export async function processHealth(
       }
     }
 
-    // Determine whether subscription is healthy to decide if MANUAL_ONLY groups can be restored
-    const isFinalSuspended = subUpdate.subscriptionStatus === "SUSPENDED";
-    const isFinalExpired = subUpdate.subscriptionStatus === "EXPIRED";
-    const subscriptionIsHealthy = !isFinalSuspended && !isFinalExpired;
-
-    // Fix: also set syncError for EXPIRED subscriptions
-    if (isFinalExpired && !subUpdate.syncError) {
-      subUpdate.syncError = "SUBSCRIPTION_EXPIRED";
-    }
-
     // Update account status + subscription fields
     await prisma.account.update({
       where: { id: accountId },
       data: {
-        status: healthStatus,
+        status: account.status === "DISABLED" ? "DISABLED" : healthStatus,
         lastHealthCheckAt: new Date(),
         ...subUpdate,
+        ...(healthStatus === "HEALTHY" && account.syncError !== "INVITE_COOLDOWN" ? { syncError: null } : {}),
       },
     });
-
-    // If subscription is unhealthy, force all groups to MANUAL_ONLY
-    if (!subscriptionIsHealthy) {
-      await prisma.familyGroup.updateMany({
-        where: { accountId },
-        data: { status: "MANUAL_ONLY" },
-      });
-      await logger.log("WARN",
-        `Subscription is ${subUpdate.subscriptionStatus}. Forced all family groups to MANUAL_ONLY`);
-    }
 
     // Opportunistic family sync: since we already have a logged-in session,
     // sync the family group state to DB.
@@ -173,17 +157,6 @@ export async function processHealth(
       });
       if (familyGroup) {
         await postTaskSync(page, prisma, familyGroup.id, account.loginEmail ?? "", logger);
-      }
-    }
-
-    // Restore MANUAL_ONLY groups back to ACTIVE only when subscription is confirmed healthy.
-    if (subscriptionIsHealthy) {
-      const restoredGroups = await prisma.familyGroup.updateMany({
-        where: { accountId, status: "MANUAL_ONLY" },
-        data: { status: "ACTIVE" },
-      });
-      if (restoredGroups.count > 0) {
-        await logger.log("INFO", `Auto-restored ${restoredGroups.count} family group(s) from MANUAL_ONLY to ACTIVE (subscription healthy)`);
       }
     }
 
@@ -210,7 +183,7 @@ export async function processHealth(
     stopHeartbeat?.();
     await browser.disconnect().catch(() => {});
     if (profileId) {
-      await adspower.closeProfile(profileId).catch(() => {});
+      await pool.closeOwned(profileId,workerId,adspower).catch(() => {});
       await pool.release(profileId, workerId).catch(() => {});
     }
     await pool.releaseAccount(accountId, workerId).catch(() => {});

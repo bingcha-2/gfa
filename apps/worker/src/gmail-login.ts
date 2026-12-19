@@ -1,3 +1,5 @@
+import { UnrecoverableError } from "bullmq";
+import { defaultManualWaitMs, manualWindowEnabled, setTaskWindow } from "./manual-window";
 /**
  * Gmail login automation module.
  *
@@ -19,6 +21,7 @@ import type { Page } from "playwright";
 import { generateTOTP, totpSecondsRemaining, markTotpUsed } from "./totp";
 import type { TaskLogger } from "./task-logger";
 import { captureStepScreenshot } from "./screenshot-capture";
+import { isQrSwitchCandidateUrl, trySwitchToQrChallenge } from "./google-qr-challenge";
 
 const GOOGLE_LOGIN_URL = "https://accounts.google.com?hl=en";
 const SUCCESS_DOMAIN = "myaccount.google.com";
@@ -137,12 +140,17 @@ export interface GmailLoginOptions {
   skipCaptchaManualWait?: boolean;
 }
 
+const INLINE_CAPTCHA_TEXT_RE =
+  /enter the characters you see|type the text you hear or see|输入您在上方看到的字符|輸入您在上方看到的字元|输入您听到或看到的文字|輸入您聽到或看到的文字|请输入图片中的字符|請輸入圖片中的字元/i;
+
 /**
  * Detect visible input errors on Google's email/identifier page.
  */
 async function checkIdentifierError(page: Page, logger: TaskLogger): Promise<GmailLoginResult | null> {
   const errorSelectors = [
     'div[jsname="B376fe"]',
+    'div[jsname="B34EJ"]',
+    'div.OyEIQ',
     '#error',
     '[aria-live="assertive"]'
   ];
@@ -157,6 +165,13 @@ async function checkIdentifierError(page: Page, logger: TaskLogger): Promise<Gma
         if (errorText && errorText.trim().length > 0) {
           const cleanText = errorText.trim().replace(/\n/g, " ");
           await logger.log("WARN", `[gmail-login] Identifier page error detected: "${cleanText}"`);
+          if (INLINE_CAPTCHA_TEXT_RE.test(cleanText)) {
+            return {
+              success: false,
+              reason: "CAPTCHA",
+              detail: `Inline CAPTCHA on identifier page: ${cleanText}`,
+            };
+          }
           const isLocked = cleanText.includes("disabled") || cleanText.includes("停用") || cleanText.includes("暂停") || cleanText.includes("suspended");
           return {
             success: false,
@@ -173,9 +188,33 @@ async function checkIdentifierError(page: Page, logger: TaskLogger): Promise<Gma
 /**
  * Detect visible input errors on Google's password page.
  */
+const EMPTY_PASSWORD_ERR_RE = /^(?:enter a password|输入密码|請輸入密碼|请输入您的密码|请输入密码)/i;
+
+function isEmptyPasswordError(result: GmailLoginResult | null): boolean {
+  if (!result || result.success) return false;
+  return EMPTY_PASSWORD_ERR_RE.test(result.detail.replace(/^Password step error:\s*/i, ""));
+}
+
+async function fillPasswordField(
+  pwdInput: import("playwright").Locator,
+  loginPassword: string,
+): Promise<void> {
+  const field = pwdInput.first();
+  await field.click({ timeout: 5000 }).catch(() => {});
+  await field.fill(loginPassword);
+  const current = await field.inputValue().catch(() => loginPassword);
+  if (current !== loginPassword) {
+    await new Promise((r) => setTimeout(r, 300));
+    await field.click({ timeout: 5000 }).catch(() => {});
+    await field.fill(loginPassword);
+  }
+}
+
 async function checkPasswordError(page: Page, logger: TaskLogger): Promise<GmailLoginResult | null> {
   const errorSelectors = [
     'div[jsname="B376fe"]',
+    'div[jsname="B34EJ"]',
+    'div.OyEIQ',
     '#error',
     '[aria-live="assertive"]'
   ];
@@ -211,7 +250,7 @@ export async function gmailLogin(
   options: GmailLoginOptions = {}
 ): Promise<GmailLoginResult> {
   const { loginEmail, loginPassword, totpSecret } = credentials;
-  const manualChallengeWaitMs = Math.max(0, Number(options.manualChallengeWaitMs || 0));
+  const manualChallengeWaitMs = Math.max(0, Number(options.manualChallengeWaitMs ?? defaultManualWaitMs()));
   const phoneChallengeWaitMs = options.skipPhoneChallengeManualWait ? 0 : manualChallengeWaitMs;
 
   await logger.log("INFO", `[gmail-login] Starting login for ${loginEmail}`);
@@ -253,12 +292,19 @@ export async function gmailLogin(
     await waitForNextState(page, 5000);
 
     // Run the error check probe immediately
+    let prePasswordCaptchaDetected = await isCaptchaPage(page, page.url()).catch(() => false);
     const initialErr = await checkIdentifierError(page, logger);
-    if (initialErr) return initialErr;
+    if (initialErr) {
+      if (!initialErr.success && initialErr.reason === "CAPTCHA") {
+        prePasswordCaptchaDetected = true;
+      } else {
+        return initialErr;
+      }
+    }
 
     // Verify the page actually advanced past the email step.
     // If still on identifier page, retry with escalating click methods.
-    for (let nextRetry = 0; nextRetry < 2; nextRetry++) {
+    for (let nextRetry = 0; nextRetry < 2 && !prePasswordCaptchaDetected; nextRetry++) {
       if (!page.url().includes("/identifier")) break;
 
       // Before re-clicking, detect if the page is already transitioning.
@@ -271,9 +317,24 @@ export async function gmailLogin(
         await page.waitForURL((url) => !url.toString().includes("/identifier"), { timeout: 5000 }).catch(() => {});
         await page.waitForLoadState("domcontentloaded", { timeout: 2000 }).catch(() => {});
         if (!page.url().includes("/identifier")) break;
+        if (await isCaptchaPage(page, page.url()).catch(() => false)) {
+          prePasswordCaptchaDetected = true;
+          break;
+        }
         // If still on identifier after patient wait, check for error again
         const loopErr = await checkIdentifierError(page, logger);
-        if (loopErr) return loopErr;
+        if (loopErr) {
+          if (!loopErr.success && loopErr.reason === "CAPTCHA") {
+            prePasswordCaptchaDetected = true;
+            break;
+          }
+          return loopErr;
+        }
+      }
+
+      if (await isCaptchaPage(page, page.url()).catch(() => false)) {
+        prePasswordCaptchaDetected = true;
+        break;
       }
 
       await logger.log("WARN", `[gmail-login] Still on identifier page after Next click — retry ${nextRetry + 1}`);
@@ -288,11 +349,17 @@ export async function gmailLogin(
 
       // Check for error after retry click
       const postClickErr = await checkIdentifierError(page, logger);
-      if (postClickErr) return postClickErr;
+      if (postClickErr) {
+        if (!postClickErr.success && postClickErr.reason === "CAPTCHA") {
+          prePasswordCaptchaDetected = true;
+          break;
+        }
+        return postClickErr;
+      }
     }
 
     // Handle "Something went wrong" error popup (up to 2 rounds).
-    for (let dismissRound = 0; dismissRound < 2; dismissRound++) {
+    for (let dismissRound = 0; dismissRound < 2 && !prePasswordCaptchaDetected; dismissRound++) {
       const dismissed = await dismissErrorPopup(page, logger);
       if (!dismissed) break;
 
@@ -313,6 +380,9 @@ export async function gmailLogin(
     );
     let passwordReadyAfterManualChallenge = false;
     try {
+      if (prePasswordCaptchaDetected) {
+        throw new Error("Pre-password CAPTCHA detected");
+      }
       await passwordInput.first().waitFor({ state: "visible", timeout: 15_000 });
     } catch {
       // Password field never appeared — check if page redirected to a known challenge
@@ -358,8 +428,8 @@ export async function gmailLogin(
           passwordReadyAfterManualChallenge = true; // Skip password wait, go to Round loop
         }
 
-        await passwordInput.first().waitFor({ state: "visible", timeout: 30_000 }).catch(() => {});
-        if (afterManualUrl !== url) {
+        if (!passwordReadyAfterManualChallenge) {
+          await passwordInput.first().waitFor({ state: "visible", timeout: 30_000 }).catch(() => {});
           const passwordVisible = (await passwordInput.count()) > 0 && await passwordInput.first().isVisible().catch(() => false);
           if (passwordVisible) {
             await logger.log("INFO", "[gmail-login] Password field appeared after manual CAPTCHA; continuing without re-navigation");
@@ -394,6 +464,7 @@ export async function gmailLogin(
           return { success: true };
         }
         await passwordInput.first().waitFor({ state: "visible", timeout: 15_000 }).catch(() => {});
+        passwordReadyAfterManualChallenge = await passwordInput.first().isVisible().catch(() => false);
       }
 
       if (!loginPassword) {
@@ -446,20 +517,33 @@ export async function gmailLogin(
       };
     }
 
-    await passwordInput.first().fill(loginPassword);
+    const passwordOrigin = new URL(page.url()).origin;
+    if (passwordOrigin === "https://myaccount.google.com" || passwordOrigin === "https://mail.google.com") {
+      return { success: true };
+    }
+    if (passwordOrigin !== "https://accounts.google.com") {
+      return { success: false, reason: "VERIFICATION_REQUIRED", detail: "登录页面已离开 Google，请人工核实" };
+    }
+    await fillPasswordField(passwordInput, loginPassword);
     await clickNext(page, logger, 0, "password");
     // After password submit: wait for URL to change (to TOTP, success, or challenge).
     // Do NOT use waitForNextState — password input is still visible and would trigger immediately.
     const pwdUrl = page.url();
-    await page.waitForURL((url) => url.toString() !== pwdUrl, { timeout: 8000 }).catch(() => {});
+    await page.waitForURL((url) => url.toString() !== pwdUrl, { timeout: 15_000 }).catch(() => {});
     await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
 
-    // Check if password submission resulted in an input error (e.g. wrong password)
+    // Check if password submission resulted in an input error (e.g. wrong password).
+    // If Google says "Enter a password", the input was cleared during transition — let the Round loop re-fill once.
     const postSubmitPwdErr = await checkPasswordError(page, logger);
-    if (postSubmitPwdErr) return postSubmitPwdErr;
+    if (postSubmitPwdErr && !isEmptyPasswordError(postSubmitPwdErr)) {
+      return postSubmitPwdErr;
+    }
 
     // Step 4: Handle post-login challenges (up to 8 rounds)
     let totpSubmitted = false;
+    let triedAnotherWay = false;
+    let triedQrChallenge = false;
+    let emptyPwdRetries = 0;
     for (let round = 0; round < 8; round++) {
       await logger.log("INFO", `[gmail-login] Round ${round + 1}, URL: ${page.url()}`);
       await captureStepScreenshot(page, logger, `gmail-login-round-${round + 1}`);
@@ -490,19 +574,26 @@ export async function gmailLogin(
       // Re-click Next to submit and avoid wasting a round
       if (roundUrl.includes("/challenge/pwd")) {
         const pwdErr = await checkPasswordError(page, logger);
-        if (pwdErr) return pwdErr;
+        const isEmptyPwdErr = isEmptyPasswordError(pwdErr);
+        if (pwdErr && (!isEmptyPwdErr || emptyPwdRetries >= 2)) return pwdErr;
+        if (isEmptyPwdErr) emptyPwdRetries++;
 
         const pwdInput = page.locator(
           'input[type="password"]:not([aria-hidden="true"]):not([name="hiddenPassword"])'
         );
         if ((await pwdInput.count()) > 0 && await pwdInput.first().isVisible()) {
           await logger.log("WARN", "[gmail-login] Still on password page — re-submitting");
-          await pwdInput.first().fill(loginPassword);
-          await clickNext(page, logger);
+          await new Promise((r) => setTimeout(r, 400));
+          await fillPasswordField(pwdInput, loginPassword);
+          await clickNext(page, logger, round, "password");
+          await page.waitForURL((url) => url.toString() !== roundUrl, { timeout: 10_000 }).catch(() => {});
+          await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
+          const afterRetryErr = await checkPasswordError(page, logger);
+          if (afterRetryErr && (!isEmptyPasswordError(afterRetryErr) || emptyPwdRetries >= 2)) return afterRetryErr;
         } else {
           await logger.log("WARN", "[gmail-login] On pwd URL but no visible input — waiting");
+          await page.waitForURL((url) => url.toString() !== roundUrl, { timeout: 8000 }).catch(() => {});
         }
-        await waitForNextState(page, 5000);
         continue;
       }
 
@@ -581,6 +672,9 @@ export async function gmailLogin(
           if (await isPhoneChallengePage(page)) {
             const detail = `Phone verification required after TOTP: ${page.url()}`;
             await logger.log("INFO", `[gmail-login] TOTP already accepted; phone challenge is active: ${page.url()}`);
+            if (await waitForManualChallengeResolution(page, logger, "PHONE_CHALLENGE", page.url(), phoneChallengeWaitMs)) {
+              continue;
+            }
             return { success: false, reason: "PHONE_CHALLENGE", detail };
           }
 
@@ -638,6 +732,9 @@ export async function gmailLogin(
         if (postTotpState === "phone") {
           const detail = `Phone verification required after TOTP: ${page.url()}`;
           await logger.log("INFO", `[gmail-login] TOTP accepted; phone challenge detected: ${page.url()}`);
+          if (await waitForManualChallengeResolution(page, logger, "PHONE_CHALLENGE", page.url(), phoneChallengeWaitMs)) {
+            continue;
+          }
           return { success: false, reason: "PHONE_CHALLENGE", detail };
         }
         if (postTotpState === "success") {
@@ -749,6 +846,57 @@ export async function gmailLogin(
         await logger.log("DEBUG", `[gmail-login] Round ${round + 1} URL does NOT contain 'challenge/selection'. URL=${roundUrl.substring(0, 120)}`);
       }
 
+      // Identity verification pages (e.g. /challenge/ipe/verify) — automatically
+      // click "Try another way" → QR-code sign-in option and return so the caller
+      // can submit the `qr_rt` unlock with the QR now displayed on screen.
+      if (!triedQrChallenge && roundUrl.includes("challenge/ipe")) {
+        triedQrChallenge = true;
+        await logger.log("INFO", `[gmail-login] Verification challenge page detected (${roundUrl.split("?")[0]}); trying QR-code sign-in path`);
+        const qrAttempt = await trySwitchToQrChallenge(page, logger);
+        if (qrAttempt.qrUrl) {
+          await captureStepScreenshot(page, logger, "gmail-login-qr-challenge", "afterScreenshotPath").catch(() => {});
+          await logger.log("INFO", "[gmail-login] ✅ QR verification page reached — returning VERIFICATION_REQUIRED for qr_rt unlock");
+          return {
+            success: false,
+            reason: "VERIFICATION_REQUIRED",
+            detail: `Google QR verification required at ${page.url()}`,
+          };
+        }
+        if (qrAttempt.clickedTryAnotherWay || qrAttempt.clickedQrOption || page.url().includes("challenge/selection")) {
+          await logger.log("INFO", `[gmail-login] QR switch navigated to ${page.url().substring(0, 120)}; continuing rounds`);
+          await page.waitForTimeout(500);
+          continue;
+        }
+        await logger.log("WARN", `[gmail-login] Could not reach QR verification option from ${roundUrl.split("?")[0]}; falling through`);
+      }
+
+      // Before treating device prompt / security key / SMS as an unrecoverable phone challenge,
+      // try clicking "Try another way" once when we have TOTP or recovery email configured.
+      if (
+        !triedAnotherWay &&
+        (totpSecret || credentials.recoveryEmail) &&
+        (roundUrl.includes("challenge/dp") || roundUrl.includes("challenge/sk") || roundUrl.includes("challenge/ipp"))
+      ) {
+        const tryAnotherWayBtn = page.locator(
+          'button:has-text("Try another way"), button:has-text("尝试其他方式"), button:has-text("嘗試其他方式"), ' +
+          'button:has-text("More ways to verify"), a:has-text("Try another way"), [role="button"]:has-text("Try another way"), ' +
+          'button:has-text("Use another"), span:has-text("Try another way")'
+        ).first();
+        const foundTryAnother = await tryAnotherWayBtn.waitFor({ state: "visible", timeout: 3000 }).then(() => true).catch(() => false);
+        if (foundTryAnother) {
+          triedAnotherWay = true;
+          await logger.log("INFO", `[gmail-login] On ${roundUrl.split("?")[0]} — clicking "Try another way" to switch to TOTP`);
+          await tryAnotherWayBtn.click().catch(() => {});
+          await page.waitForURL((url) => url.toString() !== roundUrl, { timeout: 8000 }).catch(() => {});
+          await page.waitForLoadState("domcontentloaded", { timeout: 3000 }).catch(() => {});
+          continue;
+        } else {
+          const btnTexts = await page.locator("button, a").allInnerTexts().catch(() => []);
+          const sample = btnTexts.map((t) => t.replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 12).join(" | ");
+          await logger.log("INFO", `[gmail-login] No "Try another way" found on ${roundUrl.split("?")[0]}; buttons=[${sample}]`);
+        }
+      }
+
       // Phone / SMS / push notification challenge (unhandled)
       // IMPORTANT: Skip this check when URL is still on /challenge/totp — after TOTP
       // submission the page may briefly show residual data-challengetype elements
@@ -781,6 +929,13 @@ export async function gmailLogin(
       return { success: true };
     }
 
+    // Still stuck on a verification challenge page (e.g. /challenge/ipe/verify)
+    if (isQrSwitchCandidateUrl(finalUrl)) {
+      const detail = `Google verification challenge not completed. Final URL: ${finalUrl}`;
+      await logger.log("WARN", `[gmail-login] ${detail}`);
+      return { success: false, reason: "VERIFICATION_REQUIRED", detail };
+    }
+
     // If still on TOTP challenge page → TOTP secret is wrong (not a generic unknown)
     if (finalUrl.includes("challenge/totp")) {
       const detail = `TOTP密钥错误：连续多次验证码均被Google拒绝，请检查该账号的TOTP密钥是否正确`;
@@ -794,6 +949,7 @@ export async function gmailLogin(
       detail: `Login did not complete after challenge handling. Final URL: ${finalUrl}`,
     };
   } catch (err) {
+    if (err instanceof UnrecoverableError) throw err;
     const detail = err instanceof Error ? err.message : String(err);
     await captureStepScreenshot(page, logger, "gmail-login-exception", "errorScreenshotPath");
     await logger.log("ERROR", `[gmail-login] Error during login: ${detail}`);
@@ -808,6 +964,7 @@ export async function gmailLogin(
       "ERR_INTERNET_DISCONNECTED",
       "ERR_NETWORK_CHANGED",
       "ERR_PROXY_CONNECTION_FAILED",
+      "ERR_SOCKS_CONNECTION_FAILED",
       "ERR_EMPTY_RESPONSE",
       "ERR_SSL",
       "ECONNRESET",
@@ -1504,7 +1661,7 @@ async function handleChallengeSelection(
   return false;
 }
 
-async function waitForManualChallengeResolution(
+export async function waitForManualChallengeResolution(
   page: Page,
   logger: TaskLogger,
   kind: "CAPTCHA" | "PHONE_CHALLENGE" | "VERIFICATION_REQUIRED",
@@ -1514,49 +1671,41 @@ async function waitForManualChallengeResolution(
   if (waitMs <= 0) {
     return false;
   }
-  const startedAt = Date.now();
-  let lastLogAt = 0;
-
-  await logger.log(
-    "WARN",
-    `[gmail-login] ${kind} requires manual action. Waiting up to ${Math.ceil(waitMs / 60000)} minutes before releasing worker.`
-  );
-
-  while (Date.now() - startedAt < waitMs) {
-    if (page.isClosed()) {
-      await logger.log("WARN", `[gmail-login] Browser closed while waiting for ${kind}; cancelling manual wait`);
-      return false;
-    }
-
-    const elapsedMs = Date.now() - startedAt;
-    if (elapsedMs - lastLogAt >= 30_000 || lastLogAt === 0) {
-      const remainingSec = Math.max(0, Math.ceil((waitMs - elapsedMs) / 1000));
-      await logger.log("INFO", `[gmail-login] Waiting for manual ${kind}; ${remainingSec}s remaining`);
-      lastLogAt = elapsedMs;
-    }
-
-    await page.waitForTimeout(MANUAL_CHALLENGE_POLL_MS);
-    await page.waitForLoadState("domcontentloaded", { timeout: 1000 }).catch(() => {});
-
-    const currentUrl = page.url();
-    if (currentUrl.includes(SUCCESS_DOMAIN) || currentUrl.includes("mail.google.com")) {
-      await logger.log("INFO", `[gmail-login] Manual ${kind} completed; account is logged in`);
+  const interactive = manualWindowEnabled();
+  const deadline = Date.now() + waitMs;
+  await logger.checkCancelled();
+  try {
+    const shown = interactive && await setTaskWindow(page, "normal");
+    const hint = shown ? "请在弹出的 AdsPower 窗口完成验证" : "请手动切换到对应的 AdsPower 窗口完成验证";
+    const prompt = kind === "PHONE_CHALLENGE" ? "正在等你按 Google 提示用手机验证" : "等待人工验证";
+    await logger.log("WARN", `[gmail-login] ${kind} ${prompt}，${hint}，最长 ${Math.ceil(waitMs / 60000)} 分钟`);
+    while (!page.isClosed() && Date.now() < deadline) {
+      await page.waitForTimeout(Math.min(MANUAL_CHALLENGE_POLL_MS, deadline - Date.now())).catch(() => {});
+      await logger.checkCancelled();
+      if (page.isClosed() || Date.now() >= deadline) break;
+      await page.waitForLoadState("domcontentloaded", { timeout: 1000 }).catch(() => {});
+      const current = page.url();
+      const url = new URL(current);
+      if (url.protocol !== "https:") continue;
+      if (url.hostname === SUCCESS_DOMAIN || url.hostname === "mail.google.com") {
+        await logger.log("INFO", "[gmail-login] 人工验证后已登录，继续原任务");
+        return true;
+      }
+      if (url.hostname !== "accounts.google.com") continue;
+      if (await isCaptchaPage(page, current).catch(() => true)) continue;
+      if (await isPhoneChallengePage(page).catch(() => true)) continue;
+      if (url.pathname.includes("/challenge/selection")) continue;
+      const passwordReady = await page.locator('input[type="password"]').first().isVisible().catch(() => false);
+      if (!passwordReady && (url.pathname === new URL(initialUrl).pathname ||
+          !/\/challenge\/(pwd|totp)(?:\/|$)/.test(url.pathname))) continue;
+      await logger.log("INFO", "[gmail-login] 已离开人工验证页，继续原登录流程");
       return true;
     }
-
-    const stillCaptcha = await isCaptchaPage(page, currentUrl).catch(() => true);
-    const stillPhone = await isPhoneChallengePage(page).catch(() => true);
-    const stillSelection = currentUrl.includes("challenge/selection");
-    const stillSameManualUrl = currentUrl === initialUrl && (stillCaptcha || stillPhone || stillSelection);
-
-    if (!stillCaptcha && !stillPhone && !stillSelection && !stillSameManualUrl) {
-      await logger.log("INFO", `[gmail-login] Manual ${kind} page changed; continuing automation at ${currentUrl}`);
-      return true;
-    }
+    await logger.log("WARN", page.isClosed() ? "验证窗口已关闭" : "等待人工验证超时");
+    return false;
+  } finally {
+    if (interactive) await setTaskWindow(page, "minimized");
   }
-
-  await logger.log("WARN", `[gmail-login] Manual ${kind} wait timed out after ${Math.ceil(waitMs / 60000)} minutes`);
-  return false;
 }
 
 async function waitForPostTotpState(
@@ -1655,7 +1804,7 @@ async function isAccountLockedPage(page: Page, url: string): Promise<boolean> {
   );
 }
 
-/** Detect CAPTCHA / reCAPTCHA challenge pages */
+/** Detect CAPTCHA / reCAPTCHA / inline image CAPTCHA challenge pages */
 async function isCaptchaPage(page: Page, url: string): Promise<boolean> {
   if (url.includes("challenge/recaptcha") || url.includes("challenge/coaptcha")) {
     return true;
@@ -1664,5 +1813,12 @@ async function isCaptchaPage(page: Page, url: string): Promise<boolean> {
   const hasRecaptcha = await page
     .locator('iframe[src*="recaptcha"], iframe[title*="reCAPTCHA"], #captcha, .g-recaptcha')
     .count();
-  return hasRecaptcha > 0;
+  if (hasRecaptcha > 0) return true;
+  // Check for Google's inline image CAPTCHA on identifier/challenge pages
+  const inlineCaptcha = page.locator('img#captchaimg, input[name="ca"], input#ca');
+  if ((await inlineCaptcha.count()) > 0 && await inlineCaptcha.first().isVisible().catch(() => false)) {
+    return true;
+  }
+  const bodyText = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "");
+  return INLINE_CAPTCHA_TEXT_RE.test(bodyText);
 }

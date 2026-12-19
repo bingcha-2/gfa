@@ -17,6 +17,30 @@ const SCHEDULER_LOCK_TTL_MS = 30 * 60 * 1000; // 30 min timeout protection
 const TASK_WAIT_TIMEOUT_MS = 10 * 60 * 1000; // 10 min per task
 const TASK_POLL_INTERVAL_MS = 5_000; // poll every 5s
 const TIMEZONE = "Asia/Shanghai";
+// Keep the persisted profile ID so existing pause settings survive upgrades.
+const SUBSCRIPTION_PROFILE = "healthy-ultra";
+const syncTimes = ["09:00", "12:00", "15:00", "18:00", "21:00"];
+const beijingClock = new Intl.DateTimeFormat("en-GB", {
+  timeZone: TIMEZONE, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+export function isSubscriptionSyncTime(now: Date) {
+  return syncTimes.includes(beijingClock.format(now));
+}
+
+const healthFields = {
+  status: true, subscriptionPlan: true, subscriptionStatus: true,
+  subscriptionExpiresAt: true, syncError: true,
+} as const;
+
+function hasActiveSubscription(account: {
+  status: string; subscriptionPlan: string | null; subscriptionStatus: string | null;
+  subscriptionExpiresAt: Date | null; syncError: string | null;
+}, now: Date) {
+  return account.status === "HEALTHY" && !account.syncError &&
+    account.subscriptionStatus === "ACTIVE" &&
+    !/免费|\bfree\b/i.test(account.subscriptionPlan ?? "") &&
+    (!account.subscriptionExpiresAt || account.subscriptionExpiresAt > now);
+}
 const CLEANUP_BATCH_SIZE = 500;
 const CLEANUP_MAX_BATCHES = 200;
 const CLEANUP_MAX_DURATION_MS = 5_000;
@@ -85,7 +109,7 @@ export class SchedulerService implements OnModuleInit {
   }
 
   async updateConfig(data: Record<string, unknown>) {
-    await this.ensureConfig();
+    const config = await this.ensureConfig();
 
     // Whitelist allowed fields
     const allowed = new Set([
@@ -101,15 +125,19 @@ export class SchedulerService implements OnModuleInit {
       "deduplicateMembersEnabled",
       "inviteTimeoutDays",
     ]);
+    if (config.id === SUBSCRIPTION_PROFILE) {
+      for (const key of allowed) if (key !== "enabled" && key !== "syncEnabled") allowed.delete(key);
+    }
     const filtered: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(data)) {
       if (allowed.has(key)) filtered[key] = value;
     }
 
-    return this.prisma.systemSchedulerConfig.update({
-      where: { id: "default" },
+    await this.prisma.systemSchedulerConfig.update({
+      where: { id: config.id },
       data: filtered,
     });
+    return this.ensureConfig();
   }
 
   // ─── Status ────────────────────────────────────────────
@@ -259,7 +287,9 @@ export class SchedulerService implements OnModuleInit {
     if (!config.enabled && !isManual) return;
 
     // Check time window (manual runs bypass)
-    if (!isManual && !this.isInRunWindow(config.runWindowStart, config.runWindowEnd)) {
+    if (!isManual && (config.id === SUBSCRIPTION_PROFILE
+      ? !config.syncEnabled || !isSubscriptionSyncTime(new Date())
+      : !this.isInRunWindow(config.runWindowStart, config.runWindowEnd))) {
       return;
     }
 
@@ -358,20 +388,23 @@ export class SchedulerService implements OnModuleInit {
     // Find HEALTHY accounts that have at least one reason to maintain
     const accounts = await this.prisma.account.findMany({
       where: {
-        status: { in: ["HEALTHY", "RISKY"] },
-        OR: [
+        archivedAt: null,
+        status: config.id === SUBSCRIPTION_PROFILE ? "HEALTHY" : { in: ["HEALTHY", "RISKY"] },
+        // A 09:01 completion must not suppress the 12:00 slot.
+        OR: config.id === SUBSCRIPTION_PROFILE ? undefined : [
           { lastAutoMaintenanceAt: null },
           { lastAutoMaintenanceAt: { lte: cooldownThreshold } },
         ],
       },
       select: {
         id: true,
-        status: true,
+        ...healthFields,
         lastAutoMaintenanceAt: true,
         familyGroups: {
-          where: { status: "ACTIVE" },
+          where: { status: { in: ["ACTIVE", "MANUAL_ONLY"] } },
           select: {
             id: true,
+            status: true,
             lastSyncedAt: true,
             members: {
               where: {
@@ -400,6 +433,10 @@ export class SchedulerService implements OnModuleInit {
     const inviteTimeout = config.inviteTimeoutDays * 24 * 60 * 60 * 1000;
 
     const candidates = accounts.filter((account) => {
+      if (config.id === SUBSCRIPTION_PROFILE) {
+        return config.syncEnabled && hasActiveSubscription(account, now) &&
+          account.familyGroups.length > 0;
+      }
       for (const group of account.familyGroups) {
         // Reason 1: stale sync (only when sync is enabled), or RISKY account auto-recovery
         if (
@@ -408,6 +445,7 @@ export class SchedulerService implements OnModuleInit {
         ) {
           return true;
         }
+        if (group.status === "MANUAL_ONLY") continue;
         // Reason 2: expired members (only when removal is enabled)
         if (
           config.removeExpiredMembersEnabled &&
@@ -434,6 +472,7 @@ export class SchedulerService implements OnModuleInit {
       if (config.deduplicateMembersEnabled && account.familyGroups.length > 1) {
         const emailSet = new Set<string>();
         for (const group of account.familyGroups) {
+          if (group.status === "MANUAL_ONLY") continue;
           for (const m of group.members) {
             // members are pre-filtered to ACTIVE/PENDING in the query
             const key = m.email.toLowerCase();
@@ -458,7 +497,7 @@ export class SchedulerService implements OnModuleInit {
         continue;
       }
       finalCandidates.push(account.id);
-      if (finalCandidates.length >= config.maxAccountsPerRun) break;
+      if (config.id !== SUBSCRIPTION_PROFILE && finalCandidates.length >= config.maxAccountsPerRun) break;
     }
 
     return finalCandidates;
@@ -487,9 +526,10 @@ export class SchedulerService implements OnModuleInit {
       select: {
         id: true,
         loginEmail: true,
+        ...healthFields,
         familyGroups: {
-          where: { status: "ACTIVE" },
-          select: { id: true, groupName: true, lastSyncedAt: true },
+          where: { status: { in: ["ACTIVE", "MANUAL_ONLY"] } },
+          select: { id: true, groupName: true, status: true, lastSyncedAt: true },
         },
       },
     });
@@ -500,12 +540,14 @@ export class SchedulerService implements OnModuleInit {
     const syncThreshold = new Date(
       now.getTime() - config.staleSyncThresholdMinutes * 60 * 1000
     );
+    const scoped = config.id === SUBSCRIPTION_PROFILE;
+    if (scoped && !hasActiveSubscription(account, now)) return result;
     let hasChanges = false;
 
     // ── Step 1: Sync ──
     if (config.syncEnabled) {
       for (const group of account.familyGroups) {
-        if (group.lastSyncedAt && group.lastSyncedAt > syncThreshold) {
+        if (!scoped && group.lastSyncedAt && group.lastSyncedAt > syncThreshold) {
           continue; // recently synced
         }
 
@@ -516,6 +558,7 @@ export class SchedulerService implements OnModuleInit {
           {
             familyGroupId: group.id,
             accountId,
+            readOnly: true,
           },
           group.id,
           accountId
@@ -528,6 +571,17 @@ export class SchedulerService implements OnModuleInit {
         }
       }
     }
+
+    if (scoped || account.familyGroups.every(group => group.status === "MANUAL_ONLY")) {
+      if (result.syncTasks) await this.prisma.account.update({
+        where: { id: accountId }, data: { lastAutoMaintenanceAt: now },
+      });
+      return result;
+    }
+
+    // Manual groups participate in read-only synchronization only.
+    account.familyGroups = account.familyGroups.filter(group => group.status !== "MANUAL_ONLY");
+    if (!account.familyGroups.length) return result;
 
     // ── Step 2: Remove expired members ──
     if (config.removeExpiredMembersEnabled) {
@@ -578,6 +632,73 @@ export class SchedulerService implements OnModuleInit {
         if (taskResult === "FAILED" || taskResult === "TIMEOUT") {
           this.logger.warn(
             `Remove task for ${member.email} result: ${taskResult}`
+          );
+        }
+      }
+    }
+
+    // ── Step 2.5: Remove unmanaged (non-AgentAccount) members ──
+    {
+      const groupIds = account.familyGroups.map((g) => g.id);
+      const [groupMembers, managedChildren] = await Promise.all([
+        this.prisma.familyMember.findMany({
+          where: {
+            familyGroupId: { in: groupIds },
+            status: { in: ["ACTIVE", "PENDING"] },
+          },
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            familyGroupId: true,
+            familyGroup: { select: { accountId: true } },
+          },
+        }),
+        this.prisma.agentAccount.findMany({ select: { loginEmail: true } }),
+      ]);
+      const managedEmailSet = new Set(
+        managedChildren.map((c) => c.loginEmail.trim().toLowerCase()),
+      );
+      const ownerEmail = (account.loginEmail ?? "").trim().toLowerCase();
+
+      for (const member of groupMembers) {
+        const emailLower = member.email.trim().toLowerCase();
+        if (!emailLower || emailLower === ownerEmail) continue;
+        if (/owner|manager|管理员|管理員/i.test(member.role ?? "")) continue;
+        if (managedEmailSet.has(emailLower)) continue;
+
+        const existingTask = await this.prisma.task.findFirst({
+          where: {
+            type: "REMOVE_MEMBER",
+            familyGroupId: member.familyGroupId,
+            status: { in: ["PENDING", "RUNNING"] },
+            payload: { contains: member.email },
+          },
+        });
+        if (existingTask) continue;
+
+        this.logger.log(
+          `[scheduler] Removing unmanaged member ${member.email} from group ${member.familyGroupId}`
+        );
+        const taskResult = await this.createAndWaitForTask(
+          "REMOVE_MEMBER",
+          "remove-member",
+          this.removeQueue,
+          {
+            familyGroupId: member.familyGroupId,
+            accountId: member.familyGroup.accountId,
+            memberEmail: member.email,
+            reason: "SCHEDULER_UNMANAGED",
+          },
+          member.familyGroupId,
+          accountId
+        );
+        result.removeTasks++;
+        hasChanges = true;
+
+        if (taskResult === "FAILED" || taskResult === "TIMEOUT") {
+          this.logger.warn(
+            `Remove unmanaged member ${member.email} result: ${taskResult}`
           );
         }
       }
@@ -656,22 +777,23 @@ export class SchedulerService implements OnModuleInit {
         // Exclude the family manager (account's own email) to avoid
         // overcounting — capacity is for non-admin seats only.
         const adminEmail = (account.loginEmail ?? "").toLowerCase();
-        const activeMembers = await this.prisma.familyMember.count({
+        const occupied = await this.prisma.familyMember.count({
           where: {
             familyGroupId: group.id,
             status: { in: ["ACTIVE", "PENDING"] },
             ...(adminEmail ? { email: { not: adminEmail } } : {}),
           },
         });
+        const pending=await this.prisma.familyMember.count({where:{familyGroupId:group.id,status:"PENDING",...(adminEmail?{email:{not:adminEmail}}:{})}});
         const NON_ADMIN_CAPACITY = 5;
-        const computedSlots = Math.max(0, NON_ADMIN_CAPACITY - activeMembers);
+        const computedSlots = Math.max(0, NON_ADMIN_CAPACITY - occupied);
 
         await this.prisma.familyGroup.update({
           where: { id: group.id },
           data: {
-            memberCount: activeMembers,
+            memberCount: occupied-pending,
             availableSlots: computedSlots,
-            pendingInviteCount: 0,
+            pendingInviteCount: pending,
           },
         });
       }
@@ -828,6 +950,7 @@ export class SchedulerService implements OnModuleInit {
     familyGroupId: string,
     accountId: string
   ): Promise<"SUCCESS" | "FAILED" | "TIMEOUT"> {
+    if(taskType==="SYNC_FAMILY_GROUP") payload={...payload,readOnly:true};
     // Check for existing active task of same type for same group/email
     const existingTask = await this.prisma.task.findFirst({
       where: {
@@ -919,11 +1042,11 @@ export class SchedulerService implements OnModuleInit {
     try {
       const now = new Date();
       const where: Record<string, unknown> = {
-        type: taskType as any,
+        type: taskType as any,source:"scheduler",retryAt:null,
         familyGroupId,
         id: { not: succeededTaskId },
         status: {
-          in: ["FAILED_RETRYABLE", "FAILED_FINAL", "MANUAL_REVIEW", "PENDING"],
+          in: ["FAILED_RETRYABLE", "FAILED_FINAL"],
         },
       };
 
@@ -941,9 +1064,9 @@ export class SchedulerService implements OnModuleInit {
 
       // Batch update all obsolete tasks
       await this.prisma.task.updateMany({
-        where: { id: { in: obsoleteTasks.map((t) => t.id) } },
+        where: { ...where, id: { in: obsoleteTasks.map((t) => t.id) } },
         data: {
-          status: "CANCELLED",
+          status: "CANCELLED",operationKey:null,
           lastErrorCode: "SUPERSEDED",
           lastErrorMessage: `被新的成功任务取代 (${succeededTaskId.slice(0, 12)})`,
           finishedAt: now,
@@ -985,6 +1108,13 @@ export class SchedulerService implements OnModuleInit {
   // ─── Helpers ───────────────────────────────────────────
 
   private async ensureConfig() {
+    // The scoped profile takes precedence, including when paused. Keep the
+    // previous maintenance configuration intact for other deployments.
+    const scoped = await this.prisma.systemSchedulerConfig.findUnique({ where: { id: SUBSCRIPTION_PROFILE } });
+    if (scoped) return {
+      ...scoped, syncTimes, runWindowStart: syncTimes[0], runWindowEnd: syncTimes[syncTimes.length - 1],
+      staleSyncThresholdMinutes: 180, accountCooldownMinutes: 0,
+    };
     const existing =
       await this.prisma.systemSchedulerConfig.findUnique({
         where: { id: "default" },
@@ -1002,7 +1132,7 @@ export class SchedulerService implements OnModuleInit {
     summary: RunSummary
   ) {
     await this.prisma.systemSchedulerConfig.update({
-      where: { id: "default" },
+      where: { id: config.id },
       data: {
         lastRunAt: new Date(),
         lastRunStatus: status,
@@ -1012,12 +1142,13 @@ export class SchedulerService implements OnModuleInit {
   }
 
   private isInRunWindow(start: string, end: string): boolean {
+    if (start === end) return true;
     const now = new Date();
     const formatter = new Intl.DateTimeFormat("en-US", {
       timeZone: TIMEZONE,
       hour: "2-digit",
       minute: "2-digit",
-      hour12: false,
+      hourCycle: "h23",
     });
     const parts = formatter.formatToParts(now);
     const currentHour = parseInt(

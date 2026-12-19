@@ -1,3 +1,7 @@
+import { loginMother } from "../mother-login";
+import { memberDetailAddress } from "../family-page-data";
+import { leaseWhere } from "../lease";
+
 /**
  * Sync family group processor.
  *
@@ -5,10 +9,10 @@
  * the data back to FamilyMember / FamilyGroup tables.
  */
 
-import { Job, UnrecoverableError } from "bullmq";
+import { Job, Queue, UnrecoverableError } from "bullmq";
 import { PrismaClient } from "@prisma/client";
-import type { SyncFamilyGroupPayload } from "@gfa/shared";
-import type { PostTaskSyncHints } from "../post-task-sync";
+import { JOB_DEFAULTS, type SyncFamilyGroupPayload } from "@gfa/shared";
+
 
 import { AdsPowerClient } from "../adspower-client";
 import { BrowserPool } from "../browser-pool";
@@ -16,8 +20,19 @@ import { WorkerBrowser } from "../browser-context";
 import { TaskLogger } from "../task-logger";
 import { gmailLogin } from "../gmail-login";
 import { handleLoginResult } from "../handle-login-result";
-import { ensureFamilyGroup } from "../ensure-family-group";
+import {
+  hasSmsUnlockCodes,
+  isSmsUnlockEligible,
+  unlockWithSmsService,
+} from "../sms-unlock";
+import { alignChildAccounts, checkJoinRoster, detachRemovedChildren } from "../family-join-sync";
+import { sameAccount } from "../empty-family";
+import { ensureGoogleOneSharing } from "../ensure-google-one-sharing";
+import { createGoogleFamily, findOrCreateDbRecord } from "../ensure-family-group";
 import { scrapeSubscriptionInfo } from "../scrape-subscription";
+import { executeInviteOnPage } from "./invite.processor";
+import { postTaskSync } from "../post-task-sync";
+import { captureInlineOAuthToken } from "./automation.processor";
 
 const GOOGLE_FAMILY_URL = "https://myaccount.google.com/family/details?hl=en";
 
@@ -26,6 +41,8 @@ export interface SyncProcessorDeps {
   adspower: AdsPowerClient;
   pool: BrowserPool;
   workerId: string;
+  removeQueue?: Queue;
+  automationQueue?: Queue;
 }
 
 export interface ScrapedMember {
@@ -67,133 +84,158 @@ export async function processSync(
 
   try {
     // Cooldown guard: skip immediately if this account recently failed login
+    if(familyGroupId && !await prisma.familyGroup.count({where:{id:familyGroupId,accountId}}))throw new UnrecoverableError("家庭组与母号不匹配");
     if (!job.data.ignoreCooldown) {
       const cooldownSecs = await pool.isLoginCoolingDown(accountId);
       if (cooldownSecs > 0) {
         await logger.log("WARN", `[sync] 主号登录冷却中（剩余 ${cooldownSecs} 秒），跳过本次同步`);
-        await logger.updateStatus("FAILED_RETRYABLE", { code: "LOGIN_COOLDOWN", message: `主号登录冷却中，剩余 ${cooldownSecs} 秒` });
         throw new Error(`LOGIN_COOLDOWN: ${cooldownSecs}s remaining`);
       }
     }
 
     // Acquire profile + open AdsPower browser (retries other profiles on failure)
-    const acquired = await pool.acquireAndOpen(workerId, accountId, adspower);
+    await logger.log("INFO","正在等待浏览器窗口");
+    const acquired = await pool.acquireAndOpen(workerId, accountId, adspower, {motherEmail: account.loginEmail});
     profileId = acquired.profileId;
     stopHeartbeat = pool.startHeartbeat(profileId, accountId, workerId);
-    await logger.updateStatus("RUNNING");
+    await logger.checkCancelled();
+    await logger.log("INFO", "已取得浏览器窗口", {
+      profileId,
+      retained: Boolean(acquired.retained),
+    });
 
-    const page = await browser.connect(acquired.debugUrl);
+    const page = await browser.connect(acquired.debugUrl, acquired.retained);
 
-    // Gmail auto-login
-    const loginResult = await gmailLogin(page, account, logger);
+    const persistedTask = await prisma.task
+      .findUnique({ where: { id: taskId }, select: { batchId: true, payload: true } })
+      .catch(() => null);
+    let persistedSyncPayload: Record<string, any> = {};
+    if (persistedTask?.payload) {
+      try {
+        persistedSyncPayload = JSON.parse(persistedTask.payload) || {};
+      } catch {
+        persistedSyncPayload = {};
+      }
+    }
+    const effectiveDisableSmsUnlock =
+      job.data.disableSmsUnlock === true || persistedSyncPayload.disableSmsUnlock === true;
+
+    let verificationTimedOut = false;
+    const canAutoSmsUnlock =
+      !effectiveDisableSmsUnlock &&
+      !acquired.retained &&
+      hasSmsUnlockCodes() &&
+      Boolean(account.loginPassword);
+    // Gmail auto-login (CAPTCHA still waits for manual resolution; phone challenge skips manual wait when SMS unlock codes are configured)
+    let loginResult = acquired.retained
+      ? await loginMother(page, account, logger)
+      : await gmailLogin(page, account, logger, canAutoSmsUnlock ? { skipPhoneChallengeManualWait: true } : {});
+    if (
+      !loginResult.success &&
+      canAutoSmsUnlock &&
+      isSmsUnlockEligible(loginResult)
+    ) {
+      await logger.log(
+        "INFO",
+        `[sync] 母号登录触发 ${loginResult.reason}，尝试自动调用短信/二维码解锁服务`,
+      );
+      const unlockResult = await unlockWithSmsService(account, logger, {
+        page,
+        refreshToken: account.refreshToken,
+      });
+      verificationTimedOut = unlockResult.timedOut === true;
+      if (unlockResult.resolved) {
+        await logger.log(
+          "INFO",
+          `[sync] 短信解锁成功，重新尝试登录母号 ${account.loginEmail}`,
+        );
+        loginResult = await gmailLogin(page, account, logger, { skipPhoneChallengeManualWait: true });
+      }
+    }
     if (!loginResult.success) {
-      await handleLoginResult(loginResult, { job, pool, prisma, logger, accountId });
+      await handleLoginResult(loginResult, { job, pool, prisma, logger, accountId, verificationTimedOut });
     }
     // Record which account is now logged into this profile
     await pool.setLastAccount(profileId!, accountId);
 
-    // Ensure family group exists (also creates DB record if first run)
-    const _syncT0 = Date.now();
-    const _syncTs = () => `[${new Date().toISOString().slice(11, 23)}][+${Date.now() - _syncT0}ms]`;
-    console.log(`${_syncTs()} [sync-flow] calling ensureFamilyGroup`);
-    await ensureFamilyGroup(page, account, prisma, logger);
-    console.log(`${_syncTs()} [sync-flow] ensureFamilyGroup done`);
+    await logger.checkCancelled();
 
-    console.log(`${_syncTs()} [sync-flow] safeGoto family page`);
     await browser.safeGoto(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
-    console.log(`${_syncTs()} [sync-flow] safeGoto done`);
-    await logger.log("INFO", "Navigated to Family page for sync");
-
-    // Scrape current members from the page (visits each member detail page for real emails)
-    const adminEmail = (account.loginEmail ?? "").trim().toLowerCase();
-    let { members, availableSlots } = await scrapeMembersFromPage(page, adminEmail);
-    await logger.log("INFO", `Found ${members.length} members on page`, { members });
-
-    // ── First-sync auto-removal: remove legacy members ──
-    // When lastSyncedAt is null this is the first sync for a newly imported account.
-    // Any members already in the group are "legacy" — they existed before our system
-    // managed this account and must be removed to free up slots.
-    const group = await prisma.familyGroup.findUnique({
-      where: { id: familyGroupId },
-      select: { lastSyncedAt: true },
-    });
-    const isFirstSync = !group?.lastSyncedAt;
-    const legacyMembers = isFirstSync
-      ? members.filter(m => !m.role.toLowerCase().includes("manager"))
-      : [];
-
-    if (legacyMembers.length > 0) {
-      await logger.log("INFO",
-        `[first-sync] 首次同步发现 ${legacyMembers.length} 个遗留成员，开始自动移除: ${legacyMembers.map(m => m.email || m.googleMemberId).join(", ")}`
-      );
-
-      // Import removeMemberOnPage at runtime to avoid circular dependency
-      const { removeMemberOnPage } = await import("./remove.processor");
-
-      for (const legacy of legacyMembers) {
-        const memberEmail = legacy.email || `gaia-${legacy.googleMemberId}@gaia.unknown`;
-        try {
-          // Navigate back to family page before each removal
-          await page.goto(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
-          await page.waitForTimeout(1000);
-
-          const result = await removeMemberOnPage(page, memberEmail, logger, {
-            password: account.loginPassword ?? undefined,
-            totpSecret: account.totpSecret ?? undefined,
-            googleMemberId: legacy.googleMemberId ?? undefined,
-            displayName: legacy.displayName ?? undefined,
-          });
-          await logger.log("INFO",
-            `[first-sync] 遗留成员 ${memberEmail} 移除结果: ${result}`
-          );
-        } catch (removeErr) {
-          await logger.log("WARN",
-            `[first-sync] 遗留成员 ${memberEmail} 移除失败: ${removeErr instanceof Error ? removeErr.message : String(removeErr)}`
-          );
-          // Continue with other members — don't let one failure block the rest
+    const adminEmail = account.loginEmail.trim().toLowerCase();
+    let hasGroup = true;
+    // Only an explicit manual/import request can change Google settings.
+    const setup = job.data.readOnly === false;
+    if (setup && account.status === "DISABLED") throw new Error("母号已禁用，无法设置家庭共享");
+    {
+      await sameAccount(page, adminEmail);
+      await page.locator('a[href*="invitemembers"], a[href*="family/member/"], a[href*="family/create"]')
+        .first().waitFor({ state: "visible", timeout: 10000 });
+      hasGroup = await page.locator('a[href*="invitemembers"], a[href*="family/member/"]').count() > 0;
+      if (hasGroup && !await page.locator('a[href*="invitemembers"]').count() &&
+          !await page.getByText(/^(delete family group|delete your family group|删除家庭群组|刪除家庭群組)$/i).count()) {
+        throw new Error("无法确认当前账号是家庭管理员，请人工核对");
+      }
+      if (!hasGroup) {
+        if (!await page.locator('a[href*="family/create"]').count()) throw new Error("无法确认家庭组状态");
+        await logger.checkCancelled();
+        if (setup) {
+          await createGoogleFamily(page, logger);
+          await sameAccount(page, adminEmail);
+          hasGroup = true;
         }
       }
+      if (!hasGroup) {
+        await prisma.$transaction(async tx=>{
+          const groups=await tx.familyGroup.findMany({where:{accountId},select:{id:true}});
+          await tx.familyMember.updateMany({
+            where: { familyGroup: { accountId }, status: { in: ["ACTIVE", "PENDING"] } },
+            data: { status: "REMOVED", removedAt: new Date() },
+          });
+          await tx.familyGroup.updateMany({ where: { accountId }, data: {
+            memberCount: 0, pendingInviteCount: 0, availableSlots: 0, lastSyncedAt: new Date(),
+          } });
+          for(const g of groups)await detachRemovedChildren(tx,g.id);
+        });
+        await logger.log("INFO", "Google 账号尚未创建家庭组，已停止分配空位");
+        await checkJoinRoster(prisma, taskId, []);
+      }
+    }
+    let effectiveGroupId = familyGroupId;
+    if (hasGroup) {
+      const { members, availableSlots } = await scrapeMembersFromPage(page, adminEmail);
+      await logger.checkCancelled();
+      const target = familyGroupId || (await findOrCreateDbRecord(prisma, account, logger, 0)).familyGroupId;
+      effectiveGroupId = target;
+      if (!familyGroupId) await prisma.task.update({ where: { id: taskId,status:"RUNNING",...leaseWhere(taskId) }, data: { familyGroupId: target } });
+      const counts = await dedupeAndUpdateGroupCounts(prisma, target, members, availableSlots, logger);
+      const children = await alignChildAccounts(prisma, target);
+      await checkJoinRoster(prisma, taskId, children);
+      await logger.log("INFO", `已按母号名单对齐 ${children.length} 个子号`);
+      await logger.log("INFO", `Sync complete: ${counts.memberCount} members, ${counts.availableSlots} slots available`);
 
-      // Re-scrape after removals to get the clean state
-      await logger.log("INFO", "[first-sync] 遗留成员移除完成，重新扫描成员列表");
-      await page.goto(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
-      await page.waitForTimeout(2000);
-      const rescrape = await scrapeMembersFromPage(page, adminEmail);
-      members = rescrape.members;
-      availableSlots = rescrape.availableSlots;
-      await logger.log("INFO",
-        `[first-sync] 重新扫描: ${members.length} 个成员, ${availableSlots} 个可用位`
-      );
     }
 
-    // Deduplicate, reconcile with DB, compute slots, and update FamilyGroup
-    const { memberCount, availableSlots: finalSlots } =
-      await dedupeAndUpdateGroupCounts(prisma, familyGroupId, members, availableSlots, logger);
-
-    await logger.updateStatus("SUCCESS");
-    await logger.log("INFO",
-      `Sync complete: ${memberCount} non-admin members, ${finalSlots} slots available`);
-
-    // If account was previously marked as unhealthy or risky, heal it since sync succeeded
-    if (account.status !== "HEALTHY" || (account as any).syncError) {
-      await prisma.account.update({
-        where: { id: accountId },
-        data: { status: "HEALTHY", syncError: null },
-      });
-      await logger.log("INFO", `Reset account status to HEALTHY and cleared syncError after successful sync`);
-    }
-
+    // A successful login does not cancel an invitation cooldown or a manual group setting.
+    const cooling = (await pool.isInviteCoolingDown(accountId)) > 0;
+    await prisma.account.update({
+      where: { id: accountId },
+      data: { status: account.status === "DISABLED" ? "DISABLED" : "HEALTHY", syncError: cooling ? "INVITE_COOLDOWN" : null },
+    });
     // Clear any accumulated failures or cooldowns
     await pool.clearAccountTaskFailures(accountId);
     await pool.clearLoginCooldown(accountId);
 
-    // Non-fatal: update subscription info while we still have an active session.
-    // IMPORTANT: This must run BEFORE the MANUAL_ONLY→ACTIVE restore logic,
-    // so we don't accidentally restore groups whose subscription is expired/suspended.
-    let subscriptionIsHealthy = true;
+    let subscriptionVerified=false;
+    let freePlan = false;
+    await logger.checkCancelled();
     try {
-      const subInfo = await scrapeSubscriptionInfo(page);
-      if (subInfo) {
+      const subInfo = await scrapeSubscriptionInfo(page, (msg) => logger.log("INFO", msg));
+      if (!subInfo) {
+        await logger.log("WARN", "未识别到 Google One 订阅信息（保留待确认状态）");
+      } else if (subInfo.status === null && subInfo.planName) {
+        await prisma.account.update({ where: { id: accountId }, data: { subscriptionPlan: subInfo.planName } });
+        await logger.log("INFO", `识别到套餐 ${subInfo.planName}，未读取到日期，保留原账单状态`);
+      } else if (subInfo?.status) {
         // Only update subscriptionStatusUpdatedAt when the status actually changes
         const currentAccount = await prisma.account.findUnique({
           where: { id: accountId },
@@ -206,7 +248,7 @@ export async function processSync(
         // date has already passed, re-classify as EXPIRED (not SUSPENDED).
         let finalExpiresAt = subInfo.expiresAt;
         let finalStatus = subInfo.status;
-        if (isSuspended && !subInfo.expiresAt && currentAccount?.subscriptionExpiresAt) {
+        if (isSuspended && subInfo.planName !== "免费版 15 GB" && !subInfo.expiresAt && currentAccount?.subscriptionExpiresAt) {
           finalExpiresAt = currentAccount.subscriptionExpiresAt;
           if (currentAccount.subscriptionExpiresAt <= new Date()) {
             finalStatus = "EXPIRED";
@@ -216,80 +258,270 @@ export async function processSync(
         }
 
         const statusChanged = currentAccount?.subscriptionStatus !== finalStatus;
-        const isFinalSuspended = finalStatus === "SUSPENDED";
-        const isFinalExpired = finalStatus === "EXPIRED";
-        const isUnhealthy = isFinalSuspended || isFinalExpired;
-
         await prisma.account.update({
           where: { id: accountId },
           data: {
             subscriptionExpiresAt: finalExpiresAt,
             subscriptionStatus: finalStatus,
             subscriptionPlan: subInfo.planName,
-            syncError: isFinalSuspended ? "SUBSCRIPTION_SUSPENDED" : isFinalExpired ? "SUBSCRIPTION_EXPIRED" : null,
             ...(statusChanged ? { subscriptionStatusUpdatedAt: new Date() } : {}),
           },
         });
 
-        if (isUnhealthy) {
-          subscriptionIsHealthy = false;
-          await prisma.familyGroup.updateMany({
-            where: { accountId },
-            data: { status: "MANUAL_ONLY" }
-          });
-          await logger.log("WARN", `Subscription is ${finalStatus}. Set syncError and forced all family groups to MANUAL_ONLY`);
-        }
-
+        freePlan = isSuspended && subInfo.planName === "免费版 15 GB";
+        subscriptionVerified=true;
         await logger.log("INFO", `Subscription refreshed: ${finalStatus}${statusChanged ? " (status changed)" : ""}, plan: ${subInfo.planName ?? "unknown"}, expires: ${finalExpiresAt?.toISOString() ?? "unknown"}`);
       }
     } catch {
-      // Fully silent: even the WARN log failing must not bubble to the outer catch.
-      // When subscription check fails, do NOT restore MANUAL_ONLY groups — keep them safe.
-      subscriptionIsHealthy = false;
-      await logger.log("WARN", "Subscription refresh failed during sync — keeping groups in current state").catch(() => {});
+      await logger.log("WARN", "Subscription refresh failed; family settings unchanged").catch(() => {});
+    }
+    if (setup) {
+      await logger.checkCancelled();
+      if (freePlan) {
+        await logger.updateStatus("FAILED_FINAL", {
+          code: "FAMILY_SHARING_UNAVAILABLE",
+          message: "家庭组名单已同步，母号为免费版 15 GB，无法开启 Google One 订阅共享",
+        });
+        return;
+      }
+      const sharing = await ensureGoogleOneSharing(page, logger, adminEmail);
+      if (!sharing.alreadyEnabled && !sharing.activated) {
+        await logger.updateStatus("FAILED_FINAL", {
+          code: "FAMILY_SHARING_UNVERIFIED",
+          message: "家庭组名单已同步，未能确认 Google One 家庭共享已开启，请检查订阅及共享设置后重新同步",
+        });
+        return;
+      }
+    }
+    if (!subscriptionVerified) {
+      await logger.updateStatus("FAILED_FINAL",{code:"SUBSCRIPTION_INCOMPLETE",message:"家庭组名单已同步，订阅信息未能完整核实，请重试同步"});
+      return;
     }
 
-    // Restore MANUAL_ONLY groups back to ACTIVE only when subscription is confirmed healthy
-    // AND account is not in invite cooldown (Google rate limit still active).
-    if (subscriptionIsHealthy) {
-      const inviteCooldownSecs = await pool.isInviteCoolingDown(accountId);
-      if (inviteCooldownSecs > 0) {
-        await logger.log("INFO",
-          `跳过恢复 MANUAL_ONLY 家庭组：账号仍在邀请冷却中（剩余 ${Math.ceil(inviteCooldownSecs / 3600)} 小时）`
-        );
-      } else {
-        // Also clear INVITE_COOLDOWN syncError since cooldown has expired
-        const acct = await prisma.account.findUnique({ where: { id: accountId }, select: { syncError: true } });
-        if (acct?.syncError === "INVITE_COOLDOWN") {
-          await prisma.account.update({
-            where: { id: accountId },
-            data: { syncError: null },
-          });
-          await logger.log("INFO", `邀请冷却已过期，已清除 INVITE_COOLDOWN syncError`);
+    // ── Same-window batch child invitations (when mother + children paired together) ──
+    const inviteEmails = [
+      ...new Set(
+        (job.data.inviteEmails ?? [])
+          .map((e) => e.trim().toLowerCase())
+          .filter((e) => e && e !== adminEmail),
+      ),
+    ];
+    let inviteRosterVerified = true;
+    if (inviteEmails.length > 0 && effectiveGroupId && hasGroup) {
+      await logger.checkCancelled();
+      const [existingMembers, freshGroup] = await Promise.all([
+        prisma.familyMember.findMany({
+          where: {
+            familyGroupId: effectiveGroupId,
+            status: { in: ["ACTIVE", "PENDING"] },
+          },
+          select: { email: true, status: true },
+        }),
+        prisma.familyGroup.findUnique({
+          where: { id: effectiveGroupId },
+          select: { availableSlots: true },
+        }),
+      ]);
+      const memberStatusByEmail = new Map(
+        existingMembers.map((m) => [m.email.trim().toLowerCase(), m.status]),
+      );
+      const pendingNewInvites: string[] = [];
+      for (const childEmail of inviteEmails) {
+        const curStatus = memberStatusByEmail.get(childEmail);
+        if (curStatus) {
+          await logger.log(
+            "INFO",
+            `[sync+pair] 子号 ${childEmail} 已在母号名单中 (${curStatus})，跳过重复发邀`,
+          );
+        } else {
+          pendingNewInvites.push(childEmail);
         }
-
-        const restoredGroups = await prisma.familyGroup.updateMany({
-          where: { accountId, status: "MANUAL_ONLY" },
-          data: { status: "ACTIVE" },
-        });
-        if (restoredGroups.count > 0) {
-          await logger.log("INFO", `已自动恢复 ${restoredGroups.count} 个家庭组从 MANUAL_ONLY 到 ACTIVE（订阅健康，邀请冷却已过）`);
+      }
+      if (pendingNewInvites.length > 0) {
+        const slots = freshGroup?.availableSlots ?? 0;
+        if (pendingNewInvites.length > slots) {
+          await logger.updateStatus("MANUAL_REVIEW", {
+            code: "GROUP_FULL",
+            message: `母号当前剩余空位 (${slots}) 不足，需发送 ${pendingNewInvites.length} 个新邀请，请核对名单`,
+          });
+          return;
+        }
+        await browser.safeGoto(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+        await sameAccount(page, adminEmail);
+        for (const childEmail of pendingNewInvites) {
+          await logger.checkCancelled();
+          await logger.log("INFO", `[sync+pair] 同窗直接向子号 ${childEmail} 发送家庭组邀请`);
+          await executeInviteOnPage(page, childEmail, logger, prisma, effectiveGroupId);
+        }
+        inviteRosterVerified = await postTaskSync(page, prisma, effectiveGroupId, adminEmail, logger);
+        if (!inviteRosterVerified) {
+          await logger.updateStatus("MANUAL_REVIEW", {
+            code: "INVITE_ROSTER_UNVERIFIED",
+            message: "邀请已提交，但未能完整核实母号家庭组最新名单，请核实名单后再继续子号接邀",
+          });
+          return;
         }
       }
     }
+
+    // ── Same-window Mother Antigravity OAuth RT capture (skip if valid RT already exists) ──
+    const shouldCaptureMotherRt =
+      Boolean(account.loginPassword) &&
+      (job.data.captureMotherRt === true || (setup && job.data.captureMotherRt !== false));
+    if (shouldCaptureMotherRt) {
+      const freshMother = await prisma.account.findUnique({
+        where: { id: accountId },
+        select: { refreshToken: true, health: true },
+      });
+      const motherNeedsRt =
+        !freshMother?.refreshToken ||
+        (freshMother.health as { google?: string } | null)?.google === "REAUTH";
+      if (motherNeedsRt) {
+        await captureInlineOAuthToken(
+          page,
+          {
+            loginEmail: account.loginEmail,
+            loginPassword: account.loginPassword!,
+            totpSecret: account.totpSecret ?? undefined,
+          },
+          logger,
+          prisma,
+          {
+            role: "mother",
+            targetId: accountId,
+            disableSmsUnlock: effectiveDisableSmsUnlock,
+            taskId,
+          },
+        );
+      } else {
+        await logger.log("INFO", `[sync] 母号已有有效 RT，跳过重复 OAuth (${account.loginEmail})`);
+      }
+    }
+
+    // ── Dispatch follow-up child accept-invite + inline RT jobs once invites are verified ──
+    if (inviteRosterVerified && job.data.pairChildIds?.length && deps.automationQueue && effectiveGroupId) {
+      for (const childId of job.data.pairChildIds) {
+        const child = await prisma.agentAccount.findUnique({ where: { id: childId } });
+        if (!child || !child.loginPassword || child.archivedAt || child.banned) continue;
+        const childEmailLower = child.loginEmail.trim().toLowerCase();
+        const memRow = await prisma.familyMember.findFirst({
+          where: {
+            familyGroupId: effectiveGroupId,
+            email: { equals: childEmailLower, mode: "insensitive" },
+            status: { in: ["PENDING", "ACTIVE"] },
+          },
+          select: { status: true },
+        });
+        if (!memRow) {
+          await logger.log("WARN", `[sync+pair] 名单中未找到子号 ${child.loginEmail} 的 PENDING/ACTIVE 记录，跳过派发接邀`);
+          continue;
+        }
+        if (memRow.status === "ACTIVE") {
+          await prisma.agentAccount.update({
+            where: { id: child.id },
+            data: {
+              familyGroupId: effectiveGroupId,
+              motherGroupId: effectiveGroupId,
+              motherAccountId: accountId,
+              autoCheckAt: new Date(),
+              autoCheckGroup: effectiveGroupId,
+              ...(child.status === "REGISTERED" || child.status === "PHONE_VERIFIED" ? { status: "IN_GROUP" } : {}),
+            },
+          });
+          await logger.log("INFO", `[sync+pair] 子号 ${child.loginEmail} 已在组内 ACTIVE，直接对齐归属`);
+          continue;
+        }
+
+        // Idempotent check: skip if an active ACCEPT_INVITE task already exists for this child & group
+        const existingActive = await prisma.task.findFirst({
+          where: {
+            type: "ACCEPT_INVITE",
+            familyGroupId: effectiveGroupId,
+            seatEmail: { equals: child.loginEmail, mode: "insensitive" },
+            status: { in: ["PENDING", "RUNNING"] },
+          },
+          select: { id: true },
+        });
+        if (existingActive) {
+          await logger.log("INFO", `[sync+pair] 子号 ${child.loginEmail} 已有进行中的接邀任务 (${existingActive.id})，不重复创建`);
+          continue;
+        }
+
+        const childTask = await prisma.task.create({
+          data: {
+            type: "ACCEPT_INVITE",
+            source: "console-family",
+            ...(persistedTask?.batchId ? { batchId: persistedTask.batchId } : {}),
+            accountId,
+            familyGroupId: effectiveGroupId,
+            seatEmail: child.loginEmail,
+            status: "PENDING",
+            payload: JSON.stringify({
+              action: "accept-invite",
+              parentTaskId: taskId,
+              email: child.loginEmail,
+              motherEmail: account.loginEmail,
+              familyGroupId: effectiveGroupId,
+              childAccountId: child.id,
+              ...(effectiveDisableSmsUnlock ? { disableSmsUnlock: true } : {}),
+            }),
+          },
+        });
+        await prisma.agentAccount.update({
+          where: { id: child.id },
+          data: { lastTaskId: childTask.id },
+        });
+        let delivered = true;
+        await deps.automationQueue
+          .add(
+            "accept-invite",
+            {
+              taskId: childTask.id,
+              action: "accept-invite",
+              credentials: {
+                email: child.loginEmail,
+                password: child.loginPassword,
+                totpSecret: child.totpSecret ?? undefined,
+                recoveryEmail: child.recoveryEmail ?? undefined,
+              },
+              familyTarget: {
+                accountId,
+                familyGroupId: effectiveGroupId,
+                childId: child.id,
+              },
+              disableSmsUnlock: effectiveDisableSmsUnlock,
+              source: "console-family",
+            },
+            { ...JOB_DEFAULTS, jobId: "automation-" + childTask.id },
+          )
+          .catch(async () => {
+            delivered = false;
+            await prisma.task.updateMany({
+              where: { id: childTask.id, status: "PENDING" },
+              data: { lastErrorCode: "WAITING_DELIVERY" },
+            });
+          });
+        if (delivered) {
+          await logger.log("INFO", `[sync+pair] 已派发子号 ${child.loginEmail} 单窗接邀+取RT任务 (${childTask.id})`);
+        } else {
+          await logger.log(
+            "WARN",
+            `[sync+pair] 子号 ${child.loginEmail} 接邀任务 (${childTask.id}) 队列暂缓，将由后台对账自动补投递`,
+          );
+        }
+      }
+    }
+
+    await logger.updateStatus("SUCCESS");
   } catch (error) {
     // Don't overwrite MANUAL_REVIEW status if login challenge was detected
     if (error instanceof UnrecoverableError) throw error;
 
     const errMsg = error instanceof Error ? error.message : String(error);
 
-    try {
-    } catch {
-      // noop
-    }
-
     await logger.updateStatus("FAILED_RETRYABLE", {
-      code: profileId ? "SYNC_ERROR" : "PROFILE_ACQUIRE_FAILED",
+      code: errMsg.startsWith("JOIN_NOT_VISIBLE") ? "JOIN_NOT_VISIBLE" :
+        errMsg.startsWith("LOGIN_COOLDOWN") ? "LOGIN_COOLDOWN" : profileId ? "SYNC_ERROR" : "PROFILE_ACQUIRE_FAILED",
       message: errMsg,
     });
 
@@ -298,7 +530,7 @@ export async function processSync(
     stopHeartbeat?.();
     await browser.disconnect().catch(() => {});
     if (profileId) {
-      await adspower.closeProfile(profileId).catch(() => {});
+      await pool.closeOwned(profileId,workerId,adspower).catch(() => {});
       await pool.release(profileId, workerId).catch(() => {});
     }
     await pool.releaseAccount(accountId, workerId).catch(() => {});
@@ -403,9 +635,9 @@ export async function scrapeMembersFromPage(
   const baseUrl = "https://myaccount.google.com/";
 
   for (const card of uniqueCards) {
-    let detailUrl = card.href.startsWith("http")
-      ? card.href
-      : `${baseUrl}${card.href}`;
+    const url=new URL(card.href,baseUrl);
+    if(url.origin!=="https://myaccount.google.com"||!url.pathname.startsWith("/family/member/"))throw Error("家庭成员详情地址无效");
+    let detailUrl=url.href;
       
     // Force English UI to reliably match "Cancel invitation" / "Revoke" button texts
     if (detailUrl.includes("?")) {
@@ -433,6 +665,8 @@ export async function scrapeMembersFromPage(
       // If the ONLY email on the page is the admin's AND this is a /g/ card (Google account page),
       // this is the manager's own card → skip entirely.
       // For /member/i/ cards (pending invites) showing admin email, keep as gaiaOnly.
+      const detailEmail = await memberDetailAddress(page);
+      if (detailEmail) rawEmails.push(detailEmail);
       const nonAdminEmails = rawEmails.filter((e) => e.toLowerCase() !== adminEmail);
       const isGoogleAccountCard = /\/g\/\d+/.test(card.href);
       if (rawEmails.length > 0 && nonAdminEmails.length === 0 && isGoogleAccountCard) {
@@ -440,7 +674,7 @@ export async function scrapeMembersFromPage(
         continue;
       }
 
-      // Use the first non-admin email as the member's email (empty → becomes gaiaOnly)
+      if(new Set(nonAdminEmails.map(e=>e.toLowerCase())).size>1) throw Error("成员详情中出现多个邮箱");
       const email = nonAdminEmails[0]?.trim().toLowerCase() ?? "";
 
       // Role
@@ -463,20 +697,11 @@ export async function scrapeMembersFromPage(
           displayName: card.displayName,
           role,
           googleMemberId: card.gaiaId,
-          isPending,
+          isPending:isPending || card.href.includes("/member/i/"),
         });
       }
     } catch {
-      // Skip unreadable member detail — still record with list-page data
-      if (card.gaiaId) {
-        members.push({
-          email: "",
-          displayName: card.displayName,
-          role: "member",
-          googleMemberId: card.gaiaId,
-          isPending: false,
-        });
-      }
+      throw Error("未能读取完整成员详情，保留上次名单");
     }
 
     // Navigate back to family list
@@ -488,6 +713,7 @@ export async function scrapeMembersFromPage(
   }
 
   // members array already excludes the Family Manager, so capacity is 5 (not 6)
+  if(!members.length && slotMatch && Number(slotMatch[1])<5)throw Error("Google 空位和空名单不一致，保留上次名单");
   const finalSlots = slotMatch ? parseInt(slotMatch[1], 10) : Math.max(0, 5 - members.length);
   return { members, availableSlots: finalSlots };
 }
@@ -502,14 +728,13 @@ export async function scrapeMembersFromPage(
  * Strategy:
  *   1. Upsert email members normally.
  *   2. For REMOVED marking: skip if gaiaOnly members exist (they may correspond to DB records).
- *   3. For gaiaOnly members: link to existing DB records via gaiaId → displayName → elimination.
+ *   3. For gaiaOnly members: only use an exact previously recorded ID.
  */
 export async function reconcileMembers(
-  prisma: PrismaClient,
+  prisma: import("@prisma/client").Prisma.TransactionClient,
   familyGroupId: string,
   scrapedMembers: ScrapedMember[],
   logger: TaskLogger,
-  hints?: PostTaskSyncHints
 ): Promise<void> {
   const emailMembers = scrapedMembers.filter((m) => !!m.email);
   const gaiaOnlyMembers = scrapedMembers.filter((m) => !m.email && !!m.googleMemberId);
@@ -558,6 +783,7 @@ export async function reconcileMembers(
         displayName: scraped.displayName || undefined,
         role: scraped.role,
         status: newStatus,
+        removedAt: null,
         // Fix #2: Only overwrite googleMemberId if scraped value is valid.
         // Prevents a failed scrape from clearing a previously correct GAIA ID.
         ...(scraped.googleMemberId ? { googleMemberId: scraped.googleMemberId } : {}),
@@ -584,7 +810,7 @@ export async function reconcileMembers(
       const updatedOrders = await prisma.order.updateMany({
         where: {
           familyGroupId,
-          userEmail: scraped.email,
+          userEmail: {equals:scraped.email,mode:"insensitive"},
           status: { in: ["INVITE_SENT", "WAIT_USER_ACCEPT", "TASK_QUEUED"] },
         },
         data: {
@@ -592,14 +818,6 @@ export async function reconcileMembers(
           resultMessage: "Member accepted invite (detected by sync)",
         },
       });
-      // Case-insensitive fallback
-      if (updatedOrders.count === 0) {
-        await prisma.$executeRawUnsafe(
-          `UPDATE "Order" SET status = 'COMPLETED', resultMessage = 'Member accepted invite (detected by sync)', updatedAt = datetime('now')
-           WHERE familyGroupId = ? AND LOWER(userEmail) = LOWER(?) AND status IN ('INVITE_SENT','WAIT_USER_ACCEPT','TASK_QUEUED')`,
-          familyGroupId, scraped.email
-        ).catch(() => {});
-      }
       if (updatedOrders.count > 0) {
         await logger.log("INFO", `Order status synced to COMPLETED for ${scraped.email} (${updatedOrders.count} order(s))`);
       }
@@ -618,6 +836,7 @@ export async function reconcileMembers(
         select: { id: true, email: true },
       });
       for (const dupe of dupes) {
+        if(!dupe.email.endsWith("@gaia.unknown"))throw Error("成员标识与邮箱冲突，请核实名单");
         await prisma.familyMember.delete({ where: { id: dupe.id } });
         await logger.log("INFO", `Deleted duplicate member record: ${dupe.email} (same gaiaId=${scraped.googleMemberId})`);
       }
@@ -628,48 +847,6 @@ export async function reconcileMembers(
   // These are members whose email Google hides (e.g. accepted invite shows display name only).
   // Also match REMOVED records — they may have been re-invited.
 
-  // --- Tier 0: Context-aware match (justInvitedEmail) ---
-  // When a processor just invited someone and we know their email, but the page
-  // shows them as gaiaOnly (pending invite, email hidden by Google), we can
-  // directly link the gaiaOnly member to the known email record.
-  if (hints?.justInvitedEmail && !scrapedEmails.has(hints.justInvitedEmail)) {
-    const invitedRecord = await prisma.familyMember.findUnique({
-      where: { familyGroupId_email: { familyGroupId, email: hints.justInvitedEmail } },
-    });
-    if (invitedRecord && !claimedIds.has(invitedRecord.id)) {
-      // Find gaiaOnly members that aren't yet claimed
-      const unclaimedGaia = gaiaOnlyMembers.filter(
-        (m) => !claimedIds.has(m.googleMemberId)
-      );
-      // Prioritize pending ones, but if none are pending, just use the unclaimed ones
-      const candidates = unclaimedGaia.filter((m) => m.isPending).length > 0 
-        ? unclaimedGaia.filter((m) => m.isPending) 
-        : unclaimedGaia;
-
-      if (candidates.length === 1) {
-        const scrape = candidates[0];
-        await prisma.familyMember.update({
-          where: { id: invitedRecord.id },
-          data: {
-            googleMemberId: scrape.googleMemberId,
-            status: scrape.isPending ? "PENDING" : "ACTIVE",
-            displayName: scrape.displayName || invitedRecord.displayName || undefined,
-          },
-        });
-        claimedIds.add(invitedRecord.id);
-        // Remove from gaiaOnlyMembers so T1-T4 don't process it again
-        const idx = gaiaOnlyMembers.indexOf(scrape);
-        if (idx >= 0) gaiaOnlyMembers.splice(idx, 1);
-        await logger.log("INFO",
-          `T0 context-match: gaia=${scrape.googleMemberId} → ${hints.justInvitedEmail} ` +
-          `(just invited, pending=${scrape.isPending})`);
-      } else if (candidates.length > 1) {
-        await logger.log("INFO",
-          `T0: ${candidates.length} gaiaOnly members — cannot disambiguate, falling to T1+`);
-      }
-    }
-  }
-
   for (const scrape of gaiaOnlyMembers) {
     const newStatus = scrape.isPending ? "PENDING" : "ACTIVE";
     await logger.log("INFO", `Linking gaiaOnly member: gaia=${scrape.googleMemberId}, name="${scrape.displayName}", pending=${scrape.isPending}`);
@@ -679,43 +856,6 @@ export async function reconcileMembers(
       where: { familyGroupId, googleMemberId: scrape.googleMemberId },
     });
     if (byGaia) {
-      // T1-fix: If matched record is a placeholder (@gaia.unknown), try to find the
-      // REAL member record that should own this GAIA ID and merge into it instead.
-      // This resolves the "split identity" problem where a real email record and a
-      // placeholder record point to the same person.
-      const isPlaceholder = byGaia.email.endsWith("@gaia.unknown");
-      if (isPlaceholder) {
-        // Look for a single real-email member that has no gaiaId and wasn't matched by scraping
-        const realCandidates = existing.filter(
-          (m) =>
-            !m.email.endsWith("@gaia.unknown") &&
-            !m.googleMemberId &&
-            !scrapedEmails.has(m.email) &&
-            !claimedIds.has(m.id) &&
-            m.status !== "REMOVED"
-        );
-        if (realCandidates.length === 1) {
-          // Found exactly one real candidate — transfer GAIA ID from placeholder to real record
-          const realMember = realCandidates[0];
-          await prisma.familyMember.update({
-            where: { id: realMember.id },
-            data: {
-              googleMemberId: scrape.googleMemberId,
-              status: newStatus,
-              displayName: scrape.displayName || realMember.displayName || undefined,
-            },
-          });
-          // Delete the placeholder record — it's now merged
-          await prisma.familyMember.delete({ where: { id: byGaia.id } }).catch(() => {});
-          claimedIds.add(realMember.id);
-          await logger.log("INFO",
-            `T1-merge: gaia=${scrape.googleMemberId} transferred from placeholder ${byGaia.email} → real member ${realMember.email} (status=${newStatus})`);
-          continue;
-        }
-        // Multiple or zero real candidates — keep updating the placeholder as before
-        await logger.log("INFO",
-          `T1: gaia=${scrape.googleMemberId} matched placeholder ${byGaia.email}, ${realCandidates.length} real candidate(s) — keeping placeholder`);
-      }
       await prisma.familyMember.update({
         where: { id: byGaia.id },
         data: {
@@ -728,95 +868,7 @@ export async function reconcileMembers(
       continue;
     }
 
-    // Tier 2: Match by displayName (include REMOVED records — may be re-invited)
-    if (scrape.displayName) {
-      const byName = await prisma.familyMember.findFirst({
-        where: { familyGroupId, displayName: scrape.displayName },
-      });
-      if (byName) {
-        await prisma.familyMember.update({
-          where: { id: byName.id },
-          data: {
-            googleMemberId: scrape.googleMemberId,
-            status: newStatus,
-          },
-        });
-        claimedIds.add(byName.id);
-        await logger.log("INFO", `T2 linked: gaia=${scrape.googleMemberId} → ${byName.email} via displayName (status=${newStatus})`);
-        continue;
-      }
-    }
-
-    // Tier 3: Elimination — prioritize REAL email members over placeholders.
-    // Split unlinked candidates into real-email vs placeholder pools.
-    const allUnlinked = existing.filter(
-      (m) =>
-        !m.googleMemberId &&
-        !scrapedEmails.has(m.email) &&
-        !claimedIds.has(m.id)
-    );
-    // T3: Prefer real-email candidates (not @gaia.unknown)
-    const realUnlinked = allUnlinked.filter((m) => !m.email.endsWith("@gaia.unknown"));
-
-    if (realUnlinked.length === 1) {
-      // Single real-email candidate — high confidence merge
-      const candidate = realUnlinked[0];
-      const nameMatches = !scrape.displayName || !candidate.displayName ||
-        scrape.displayName === candidate.displayName;
-
-      if (nameMatches) {
-        await prisma.familyMember.update({
-          where: { id: candidate.id },
-          data: {
-            googleMemberId: scrape.googleMemberId,
-            status: newStatus,
-            displayName: scrape.displayName || candidate.displayName || undefined,
-          },
-        });
-        claimedIds.add(candidate.id);
-        await logger.log("INFO", `T3 linked: gaia=${scrape.googleMemberId} → ${candidate.email} by elimination (${realUnlinked.length} real, ${allUnlinked.length} total unlinked, status=${newStatus})`);
-        continue;
-      } else {
-        await logger.log("WARN",
-          `T3 skipped: sole real candidate ${candidate.email} displayName="${candidate.displayName}" ` +
-          `vs scraped="${scrape.displayName}" — mismatch`
-        );
-      }
-    } else if (realUnlinked.length > 1) {
-      await logger.log("INFO",
-        `T3: ${realUnlinked.length} real unlinked candidates — cannot disambiguate, trying T3b`);
-    }
-
-    // T3b: Among multiple real candidates, try displayName match
-    if (realUnlinked.length > 1 && scrape.displayName) {
-      const byNameInUnlinked = realUnlinked.filter(
-        (m) => m.displayName && m.displayName === scrape.displayName
-      );
-      if (byNameInUnlinked.length === 1) {
-        const candidate = byNameInUnlinked[0];
-        await prisma.familyMember.update({
-          where: { id: candidate.id },
-          data: {
-            googleMemberId: scrape.googleMemberId,
-            status: newStatus,
-          },
-        });
-        claimedIds.add(candidate.id);
-        await logger.log("INFO", `T3b linked: gaia=${scrape.googleMemberId} → ${candidate.email} via displayName among ${realUnlinked.length} candidates (status=${newStatus})`);
-        continue;
-      }
-    }
-
-    // Tier 4 (last resort): create placeholder — but only if no real candidate exists
-    // Skip placeholder creation when caller opts out (e.g., replace processor
-    // where the just-invited member may appear as a new gaiaOnly entry)
-    if (hints?.skipPlaceholders) {
-      await logger.log("INFO",
-        `T4 skipped (skipPlaceholders): gaia=${scrape.googleMemberId} ("${scrape.displayName}") — ` +
-        `will be resolved on next full sync.`
-      );
-      continue;
-    }
+    // Never infer an email from display names or an unmatched invitation.
     const placeholder = `pending-${scrape.googleMemberId}@gaia.unknown`;
     await prisma.familyMember.upsert({
       where: { familyGroupId_email: { familyGroupId, email: placeholder } },
@@ -837,7 +889,7 @@ export async function reconcileMembers(
     });
     await logger.log("WARN",
       `T4 created placeholder for gaia=${scrape.googleMemberId} ("${scrape.displayName}") — ` +
-      `real email unknown. ${realUnlinked.length} real / ${allUnlinked.length} total unmatched.`
+      `real email unknown.`
     );
   }
 
@@ -851,7 +903,7 @@ export async function reconcileMembers(
   const scrapedGaiaIds = new Set(scrapedMembers.filter((m) => m.googleMemberId).map((m) => m.googleMemberId));
 
   for (const member of existing) {
-    if (member.status === "REMOVED") continue;
+    if (member.status === "REMOVED" || (gaiaOnlyMembers.length && !member.googleMemberId)) continue;
     if (scrapedEmails.has(member.email)) continue;
     if (claimedIds.has(member.id)) continue;
     if (member.googleMemberId && scrapedGaiaIds.has(member.googleMemberId)) continue;
@@ -879,8 +931,10 @@ export async function dedupeAndUpdateGroupCounts(
   members: ScrapedMember[],       // raw scraped (may contain duplicates)
   pageSlots: number,              // availableSlots from scrapeMembersFromPage
   logger: TaskLogger,
-  opts?: { skipReconcile?: boolean; hints?: PostTaskSyncHints }
+  opts?: { skipReconcile?: boolean }
 ): Promise<{ memberCount: number; availableSlots: number }> {
+  return prisma.$transaction(async tx=>{
+  await tx.$queryRaw`SELECT id FROM "FamilyGroup" WHERE id=${familyGroupId} FOR UPDATE`;
   // --- Deduplicate by email ---
   const seenEmails = new Set<string>();
   const dedupedMembers = members.filter((m) => {
@@ -898,9 +952,10 @@ export async function dedupeAndUpdateGroupCounts(
 
   // --- Reconcile with DB ---
   if (!opts?.skipReconcile) {
-    await reconcileMembers(prisma, familyGroupId, dedupedMembers, logger, opts?.hints);
+    await reconcileMembers(tx, familyGroupId, dedupedMembers, logger);
   }
 
+  if (!opts?.skipReconcile) await detachRemovedChildren(tx,familyGroupId);
   // --- Compute slot counts ---
   // Use RAW (non-deduped) count for slots because Google counts duplicate
   // invitations as separate occupied slots.
@@ -910,6 +965,8 @@ export async function dedupeAndUpdateGroupCounts(
   const dedupedNonAdmin = dedupedMembers.filter(
     (m) => !m.role.toLowerCase().includes("manager")
   );
+  const activeNonAdmin = dedupedNonAdmin.filter((m) => !m.isPending);
+  const pendingNonAdmin = dedupedNonAdmin.filter((m) => m.isPending);
   const computedSlots = Math.max(0, NON_ADMIN_CAPACITY - rawNonAdmin.length);
 
   // Diagnostic: log divergence between Google invite link and computed value.
@@ -922,20 +979,21 @@ export async function dedupeAndUpdateGroupCounts(
   }
 
   // --- Update DB ---
-  await prisma.familyGroup.update({
+  const saved=await tx.familyGroup.update({
     where: { id: familyGroupId },
     data: {
-      memberCount: dedupedNonAdmin.length,
+      memberCount: activeNonAdmin.length,
       availableSlots: computedSlots,
-      pendingInviteCount: 0,  // Reset: sync gives real state from Google
+      pendingInviteCount: pendingNonAdmin.length,
       lastSyncedAt: new Date(),
     },
   });
 
   await logger.log("INFO",
-    `Group counts updated: ${dedupedNonAdmin.length} members, ${computedSlots} slots available`);
+    `Group counts updated: ${activeNonAdmin.length} active members, ${pendingNonAdmin.length} pending invites, ${computedSlots} slots available`);
 
-  return { memberCount: dedupedNonAdmin.length, availableSlots: computedSlots };
+  return {memberCount:saved.memberCount,availableSlots:saved.availableSlots};
+  },{timeout:20000});
 }
 
 /**
@@ -949,7 +1007,7 @@ export async function dedupeAndUpdateGroupCounts(
  * Full sync (dedupeAndUpdateGroupCounts) still uses scraped data as authoritative source.
  */
 export async function recalcGroupCountsFromDB(
-  prisma: PrismaClient,
+  prisma: import("@prisma/client").Prisma.TransactionClient,
   familyGroupId: string,
   logger?: TaskLogger
 ): Promise<{ memberCount: number; availableSlots: number }> {
@@ -961,20 +1019,30 @@ export async function recalcGroupCountsFromDB(
   });
   const adminEmail = (group?.account?.loginEmail ?? "").trim().toLowerCase();
 
-  const activeMembers = await prisma.familyMember.count({
-    where: {
-      familyGroupId,
-      status: { in: ["ACTIVE", "PENDING"] },
-      ...(adminEmail ? { email: { not: adminEmail } } : {}),
-    },
-  });
+  const [activeMembers, pendingMembers] = await Promise.all([
+    prisma.familyMember.count({
+      where: {
+        familyGroupId,
+        status: "ACTIVE",
+        ...(adminEmail ? { email: { not: adminEmail } } : {}),
+      },
+    }),
+    prisma.familyMember.count({
+      where: {
+        familyGroupId,
+        status: "PENDING",
+        ...(adminEmail ? { email: { not: adminEmail } } : {}),
+      },
+    }),
+  ]);
 
-  const computedSlots = Math.max(0, NON_ADMIN_CAPACITY - activeMembers);
+  const computedSlots = Math.max(0, NON_ADMIN_CAPACITY - (activeMembers + pendingMembers));
 
   await prisma.familyGroup.update({
     where: { id: familyGroupId },
     data: {
       memberCount: activeMembers,
+      pendingInviteCount: pendingMembers,
       availableSlots: computedSlots,
       lastSyncedAt: new Date(),
     },
@@ -982,7 +1050,7 @@ export async function recalcGroupCountsFromDB(
 
   if (logger) {
     await logger.log("INFO",
-      `Group counts recalculated from DB: ${activeMembers} members, ${computedSlots} slots available`);
+      `Group counts recalculated from DB: ${activeMembers} active, ${pendingMembers} pending, ${computedSlots} slots available`);
   }
 
   return { memberCount: activeMembers, availableSlots: computedSlots };

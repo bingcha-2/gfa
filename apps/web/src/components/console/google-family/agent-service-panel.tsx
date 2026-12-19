@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import { planLabel, planDate } from "@/lib/console/family-status";
 import { apiRequest, getErrorMessage } from "@/lib/console/client-api";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusBadge } from "./status-badge";
@@ -332,7 +333,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
   const [agentTotalPages, setAgentTotalPages] = useState(0);
   const [motherOptions, setMotherOptions] = useState<Array<{
     groupId: string; groupName: string; accountId: string; accountName: string; accountEmail: string;
-    subscriptionExpiresAt: string | null; subscriptionStatus: string | null;
+    subscriptionExpiresAt: string | null; subscriptionStatus: string | null; subscriptionPlan?: string | null;
     memberCount: number; availableSlots: number; poolChildCount: number; pendingChildCount: number;
   }>>([]);
   const [motherLoading, setMotherLoading] = useState(false);
@@ -360,7 +361,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
   // (REMOVED — migrated to child account management)
 
 
-  // ── Account Tokens (母号Token) ──
+  // ── Account Tokens (母号 Token) ──
   const [accountTokens, setAccountTokens] = useState<AccountTokenEntry[]>([]);
   const [accountTokenLoading, setAccountTokenLoading] = useState(false);
   const [accountTokenSelected, setAccountTokenSelected] = useState<Set<string>>(new Set());
@@ -435,7 +436,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
       setAccountTokenTotal(data.total);
       setAccountTokenTotalPages(data.totalPages);
       setAccountTokenSummary(data.summary);
-    } catch { /* ignore */ }
+    } catch (err) { showToast("error", `加载母号授权失败，${getErrorMessage(err)}`); }
     setAccountTokenLoading(false);
   }, [accountTokenPage, accountTokenPageSize]);
 
@@ -659,15 +660,10 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
 
   const handleJoinGroup = async (agentId: string, groupId: string) => {
     try {
-      // First we need to trigger the accept-invite for this agent account
-      const result = await apiRequest<{ taskId: string }>(`agent-accounts/${agentId}/accept-invite`, { method: "POST" });
-      showToast("success", `进组任务已提交 (${result.taskId.slice(-6)})`);
+      if (!window.confirm("由所选母号发送邀请并由子号接受。子号原有的空家庭组可能自动解散，确认继续？")) return;
+      const result = await apiRequest<{ taskId: string }>(`agent-accounts/${agentId}/join`, { method: "POST", body: { groupId } });
+      showToast("success", `进组任务已提交 (${result.taskId.slice(-6)})，进组后将自动同步母号和子号`);
       setShowJoinModal(null);
-      // Update the agent account's familyGroupId locally
-      await apiRequest(`agent-accounts/${agentId}`, {
-        method: "PATCH",
-        body: { familyGroupId: groupId },
-      }).catch(() => {});
       setTimeout(() => { loadAgentAccountsByPool(agentSubTab); loadAgentStats(); }, 3000);
     } catch (err) {
       showToast("error", getErrorMessage(err));
@@ -828,16 +824,19 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
 
   const TABS: { id: TabId; label: string; emoji: string }[] = [
     { id: "accounts-mgmt", label: "子号管理", emoji: "👤" },
-    { id: "account-tokens", label: "母号Token", emoji: "🔑" },
+    { id: "account-tokens", label: "母号 Token", emoji: "🔑" },
     { id: "phone-pool", label: "手机号池", emoji: "☎️" },
   ];
 
   return (
     <div className="panel-stack">
       <div className="section-copy">
-        <p className="label">Agent Service</p>
-        <h2 className="panel-title">代理服务</h2>
-        <p className="muted">统一子号生命周期管理 — 录入 → 验证 → 进组 → 上号</p>
+        <h2 className="panel-title">子号池</h2>
+        <p className="text-sm text-muted-foreground">
+          {activeTab === "accounts-mgmt" ? "管理子号、查看进组状态和关联母号。家庭组邀请无需母号 Token。" :
+            activeTab === "account-tokens" ? "管理母号授权。手机验证用于获取 Token，家庭组邀请无需此步骤。" :
+            "管理手机验证任务可用的号码。"}
+        </p>
       </div>
 
       {/* Tab bar */}
@@ -849,7 +848,6 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
             onClick={() => setActiveTab(tab.id)}
             type="button"
           >
-            <span>{tab.emoji}</span>
             <span>{tab.label}</span>
             {tab.id === "accounts-mgmt" && agentStats && agentStats.total > 0 && (
               <span className="agent-tab-badge">{agentStats.total}</span>
@@ -1227,7 +1225,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                 {motherLoading ? (
                   <div style={{ textAlign: "center", padding: 32 }}><Spinner size={20} color="var(--accent)" /></div>
                 ) : motherOptions.length === 0 ? (
-                  <p className="muted">没有可用母号</p>
+                  <p className="muted">暂无可手动邀请的空位，请检查家庭组状态和母号登录状态</p>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     {motherOptions.map(opt => (
@@ -1240,7 +1238,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                         <div style={{ textAlign: "right", fontSize: 11 }}>
                           <div>号池: <strong>{opt.poolChildCount}</strong> · 待上号: <strong>{opt.pendingChildCount}</strong></div>
                           <div>成员: {opt.memberCount} · 空位: <strong style={{ color: opt.availableSlots > 0 ? "var(--green)" : "var(--red)" }}>{opt.availableSlots}</strong></div>
-                          <div style={{ opacity: 0.7 }}>到期: {opt.subscriptionExpiresAt ? new Date(opt.subscriptionExpiresAt).toLocaleDateString("zh-CN") : "未知"}</div>
+                          <div style={{ opacity: 0.7 }}>{planLabel(opt)}{planDate(opt) && ` · 到期 ${planDate(opt)}`}</div>
                         </div>
                       </div>
                     ))}
@@ -1350,7 +1348,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                 {motherLoading ? (
                   <div style={{ textAlign: "center", padding: 32 }}><Spinner size={20} color="var(--accent)" /></div>
                 ) : motherOptions.length === 0 ? (
-                  <p className="muted">没有可用母号</p>
+                  <p className="muted">暂无可手动邀请的空位，请检查家庭组状态和母号登录状态</p>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     {motherOptions.map(opt => (
@@ -1363,7 +1361,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                         <div style={{ textAlign: "right", fontSize: 11 }}>
                           <div>号池: <strong>{opt.poolChildCount}</strong></div>
                           <div>成员: {opt.memberCount} · 空位: <strong style={{ color: opt.availableSlots > 0 ? "var(--green)" : "var(--red)" }}>{opt.availableSlots}</strong></div>
-                          <div style={{ opacity: 0.7 }}>到期: {opt.subscriptionExpiresAt ? new Date(opt.subscriptionExpiresAt).toLocaleDateString("zh-CN") : "未知"}</div>
+                          <div style={{ opacity: 0.7 }}>{planLabel(opt)}{planDate(opt) && ` · 到期 ${planDate(opt)}`}</div>
                         </div>
                       </div>
                     ))}
@@ -1378,24 +1376,24 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
         </div>
       )}
 
-      {/* ─── Account Tokens Tab (母号Token) ─── */}
+      {/* ─── Account Tokens Tab (母号 Token) ─── */}
       {activeTab === "account-tokens" && (
         <div className="agent-workspace">
           <div className="agent-toolbar">
-            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 onClick={() => loadAccountTokens()}
                 disabled={accountTokenLoading}
                 type="button"
               >
-                {accountTokenLoading ? "加载中…" : "🔄 刷新"}
+                {accountTokenLoading ? "加载中…" : "刷新"}
               </Button>
               {accountTokenSelected.size > 0 && (
                 <>
                   <Button
                     size="sm"
-                    style={{ background: 'var(--accent, #6366f1)' }}
+                    variant="outline"
                     onClick={() => {
                       const emails = accountTokens
                         .filter(a => accountTokenSelected.has(a.id))
@@ -1406,11 +1404,11 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                     }}
                     type="button"
                   >
-                    📋 复制邮箱 ({accountTokenSelected.size})
+                    复制邮箱 ({accountTokenSelected.size})
                   </Button>
                   <Button
                     size="sm"
-                    style={{ background: 'var(--emerald, #059669)' }}
+                    variant="outline"
                     onClick={() => {
                       const tokens = accountTokens
                         .filter(a => accountTokenSelected.has(a.id) && a.refreshToken)
@@ -1426,11 +1424,11 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                     }}
                     type="button"
                   >
-                    🔑 复制Token ({accountTokens.filter(a => accountTokenSelected.has(a.id) && a.refreshToken).length})
+                    复制 Token ({accountTokens.filter(a => accountTokenSelected.has(a.id) && a.refreshToken).length})
                   </Button>
                   <Button
                     size="sm"
-                    style={{ background: 'var(--blue, #2563eb)' }}
+                    variant="outline"
                     onClick={() => {
                       const lines = accountTokens
                         .filter(a => accountTokenSelected.has(a.id) && a.refreshToken)
@@ -1446,7 +1444,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                     }}
                     type="button"
                   >
-                    📄 复制邮箱|Token
+                    复制邮箱|Token
                   </Button>
                   <Button
                     onClick={async () => {
@@ -1512,7 +1510,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                     }}
                     type="button"
                   >
-                    📱 批量验证 ({accountTokenSelected.size})
+                    批量手机验证 ({accountTokenSelected.size})
                   </Button>
                 </>
               )}
@@ -1523,7 +1521,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                 <>
                   {" "}· {accountTokenSummary.unused} 未用
                   {" "}· {accountTokenSummary.used} 已用
-                  {" "}· {accountTokenSummary.noToken} 无Token
+                  {" "}· {accountTokenSummary.noToken} 无 Token
                 </>
               )}
             </span>
@@ -1536,7 +1534,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
             </div>
           ) : accountTokens.length === 0 ? (
             <div className="empty-state">
-              <p>没有配置了密码的母号</p>
+              <p>暂无已配置登录密码的母号</p>
             </div>
           ) : (
             <>
@@ -1557,10 +1555,8 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                           }}
                         />
                       </th>
-                      <th>母号邮箱</th>
-                      <th>名称</th>
-                      <th>订阅计划</th>
-                      <th>订阅到期</th>
+                      <th>母号</th>
+                      <th>订阅信息</th>
                       <th>Token 状态</th>
                       <th>获取时间</th>
                       <th>操作</th>
@@ -1587,47 +1583,14 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                               }}
                             />
                           </td>
-                          <td style={{ fontFamily: "monospace", fontSize: 12 }}>{account.loginEmail}</td>
-                          <td>{account.name}</td>
-                          <td style={{ fontSize: 11 }}>
-                            {account.subscriptionPlan ? (
-                              <span style={{
-                                color: account.subscriptionPlan.toLowerCase().includes("ultra") ? "var(--accent)" : "var(--text-secondary)",
-                                fontWeight: account.subscriptionPlan.toLowerCase().includes("ultra") ? 600 : 400,
-                              }}>
-                                {account.subscriptionPlan.toLowerCase().includes("ultra") ? "⭐ " : ""}
-                                {account.subscriptionPlan}
-                              </span>
-                            ) : (
-                              <span style={{ opacity: 0.4 }}>—</span>
-                            )}
-                            {account.subscriptionStatus && account.subscriptionStatus !== "ACTIVE" && (
-                              <span style={{ fontSize: 10, color: "var(--red)", marginLeft: 4 }}>
-                                ({account.subscriptionStatus})
-                              </span>
-                            )}
+                          <td>
+                            <div className="font-medium">{account.loginEmail}</div>
+                            {account.name && account.name !== account.loginEmail.split("@")[0] &&
+                              <div className="text-xs text-muted-foreground">{account.name}</div>}
                           </td>
-                          <td style={{ fontSize: 11, whiteSpace: "nowrap" }}>
-                            {account.subscriptionExpiresAt ? (() => {
-                              const exp = new Date(account.subscriptionExpiresAt);
-                              const now = new Date();
-                              const daysLeft = Math.ceil((exp.getTime() - now.getTime()) / 86400000);
-                              const isExpired = daysLeft < 0;
-                              const isExpiringSoon = daysLeft >= 0 && daysLeft <= 7;
-                              return (
-                                <span style={{
-                                  color: isExpired ? "var(--red)" : isExpiringSoon ? "var(--amber)" : "var(--green)",
-                                  fontWeight: (isExpired || isExpiringSoon) ? 600 : 400,
-                                }}>
-                                  {exp.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })}
-                                  <span style={{ fontSize: 10, marginLeft: 2, opacity: 0.8 }}>
-                                    {isExpired ? `(已过期${Math.abs(daysLeft)}天)` : `(${daysLeft}天)`}
-                                  </span>
-                                </span>
-                              );
-                            })() : (
-                              <span style={{ opacity: 0.4 }}>—</span>
-                            )}
+                          <td>
+                            {planLabel(account)}
+                            {planDate(account) && <div className="text-xs text-muted-foreground">到期 {planDate(account)}</div>}
                           </td>
                           <td>
                             {isVerifying ? (
@@ -1639,7 +1602,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                               </span>
                             ) : taskInfo?.status === "FAILED_FINAL" ? (
                               <span style={{ color: "var(--red)", fontSize: 12 }} title={taskInfo.errorMessage}>
-                                ❌ {(taskInfo.errorMessage || "失败").slice(0, 30)}
+                                {(taskInfo.errorMessage || "失败").slice(0, 30)}
                               </span>
                             ) : account.refreshToken ? (
                               account.tokenStatus === "used" ? (
@@ -1673,7 +1636,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                                   }}
                                   type="button"
                                 >
-                                  📋 复制
+                                  复制
                                 </Button>
                               )}
                               {/* Toggle used/unused */}
@@ -1767,7 +1730,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                                   }}
                                   type="button"
                                 >
-                                  📱 验证
+                                  手机验证
                                 </Button>
                               )}
                               {/* Delete Token */}
@@ -1789,7 +1752,7 @@ export function AgentServicePanel({ showToast }: AgentServicePanelProps) {
                                     }
                                   }}
                                 >
-                                  {isTokenDeleting ? <Spinner size={10} color="currentColor" /> : "🗑️ 删除"}
+                                  {isTokenDeleting ? <Spinner size={10} color="currentColor" /> : "删除"}
                                 </ConfirmButton>
                               )}
                             </div>

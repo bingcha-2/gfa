@@ -107,7 +107,8 @@ export async function createTestTask(
       familyGroupId: overrides.familyGroupId,
       accountId: overrides.accountId,
       payload: overrides.payload ?? "{}",
-      status: (overrides.status as any) ?? "PENDING",
+      status: (overrides.status as any) ?? "RUNNING",
+      startedAt: !overrides.status || overrides.status==="RUNNING" ? new Date() : null,
     }
   });
 }

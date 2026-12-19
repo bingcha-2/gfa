@@ -34,6 +34,7 @@ export interface HandleLoginResultContext {
   prisma: PrismaClient;
   logger: TaskLogger;
   accountId: string;
+  verificationTimedOut?: boolean;
   /**
    * When true, the last-attempt handler returns instead of throwing
    * UnrecoverableError. Used by health.processor which needs to update
@@ -167,8 +168,11 @@ export async function handleLoginResult(
 
   const detailSuffix = loginResult.detail ? `：${loginResult.detail}` : '';
   await logger.updateStatus("MANUAL_REVIEW", {
-    code: newAccountStatus ? `ACCOUNT_${newAccountStatus}` : "LOGIN_FAILED",
-    message: `登录失败（${reasonCN}${detailSuffix}），请手动检查账号`,
+    code: ctx.verificationTimedOut ? "VERIFICATION_STATUS_UNKNOWN" :
+      newAccountStatus ? `ACCOUNT_${newAccountStatus}` : "LOGIN_FAILED",
+    message: ctx.verificationTimedOut
+      ? "Google 验证尚未确认。本机等待超时，外部验证结果未知，请先核实原订单，勿重复提交。"
+      : `登录失败（${reasonCN}${detailSuffix}），请手动检查账号`,
   });
 
   if (ctx.returnOnFinal) {

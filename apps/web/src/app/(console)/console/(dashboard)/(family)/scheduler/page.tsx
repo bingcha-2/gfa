@@ -1,5 +1,7 @@
 "use client";
 
+import { taskNames, taskStates } from "@/lib/console/task-labels";
+
 import { useState, useEffect, useCallback } from "react";
 import { apiRequest, getErrorMessage } from "@/lib/console/client-api";
 import { toast } from "sonner";
@@ -24,6 +26,7 @@ import {
 import { Play, Save, RefreshCw, Loader2, Clock, CheckCircle2, XCircle, AlertTriangle, Pause } from "lucide-react";
 
 type SchedulerConfig = {
+  syncTimes?: string[];
   id: string; enabled: boolean; maxAccountsPerRun: number; accountCooldownMinutes: number;
   runWindowStart: string; runWindowEnd: string; staleSyncThresholdMinutes: number;
   syncEnabled: boolean; removeExpiredMembersEnabled: boolean;
@@ -45,7 +48,7 @@ type SchedulerTask = {
   account: { id: string; name: string; loginEmail: string } | null;
 };
 
-const TYPE_LABELS: Record<string, string> = { SYNC_FAMILY_GROUP: "同步", REMOVE_MEMBER: "踢人", INVITE_MEMBER: "邀请", REPLACE_MEMBER: "替换" };
+
 const PAGE_SIZE = 15;
 
 function fmtTime(iso: string | null): string {
@@ -54,12 +57,20 @@ function fmtTime(iso: string | null): string {
 }
 
 function statusBadge(s: string) {
-  if (["SUCCESS", "INVITE_SENT", "REPLACED_AND_INVITE_SENT"].includes(s)) return <Badge variant="default" className="text-xs">{s}</Badge>;
-  if (["PENDING", "RUNNING"].includes(s)) return <Badge variant="secondary" className="text-xs">{s}</Badge>;
-  return <Badge variant="destructive" className="text-xs">{s}</Badge>;
+  if (["SUCCESS", "INVITE_SENT", "REPLACED_AND_INVITE_SENT"].includes(s)) return <Badge variant="default" className="text-xs">{taskStates[s] ?? "未知状态"}</Badge>;
+  if (["PENDING", "RUNNING"].includes(s)) return <Badge variant="secondary" className="text-xs">{taskStates[s] ?? "未知状态"}</Badge>;
+  return <Badge variant="destructive" className="text-xs">{taskStates[s] ?? "未知状态"}</Badge>;
 }
 
 export default function SchedulerPage() {
+  const [checking,setChecking]=useState(false);
+  const [proxy,setProxy]=useState<{address:string;ok:boolean|null;ms:number;failures:number}>();
+  async function checkProxy(){
+    setChecking(true);
+    try{setProxy(await apiRequest("tasks/proxy-check",{method:"POST"}))}
+    catch(e){toast.error(getErrorMessage(e))}
+    finally{setChecking(false)}
+  }
   const [config, setConfig] = useState<SchedulerConfig | null>(null);
   const [status, setStatus] = useState<SchedulerStatus | null>(null);
   const [tasks, setTasks] = useState<SchedulerTask[]>([]);
@@ -102,6 +113,7 @@ export default function SchedulerPage() {
   }
 
   const merged = { ...config, ...draft } as SchedulerConfig;
+  const subscribedOnly = !!merged.syncTimes;
   const hasDraft = Object.keys(draft).length > 0;
   const summary = status?.lastRunSummary;
 
@@ -117,6 +129,11 @@ export default function SchedulerPage() {
 
   return (
     <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-5 py-4">
+        <div><h2 className="font-semibold">家庭组代理</h2><p className="mt-1 text-sm text-muted-foreground" aria-live="polite">
+        {proxy?`${proxy.address} · ${proxy.ok===null?"未配置全局代理":proxy.ok?"连接正常 · "+proxy.ms+" ms":"连接失败"} · 近 24 小时有 ${proxy.failures} 个任务记录过 SOCKS 错误`:"通过全局代理访问 Google 家庭组页面，不登录账号。"}</p></div>
+        <Button variant="outline" disabled={checking} onClick={()=>void checkProxy()}>{checking?"检测中…":"检测连接"}</Button>
+      </div>
       {/* Status + Config side by side */}
       <div className="grid gap-6 md:grid-cols-2">
         {/* Status */}
@@ -161,27 +178,30 @@ export default function SchedulerPage() {
         {/* Config */}
         <Card>
           <CardHeader>
-            <CardTitle>维护配置</CardTitle>
+            <CardTitle>{subscribedOnly ? "订阅母号定期同步" : "维护配置"}</CardTitle>
+            {subscribedOnly && <p className="text-sm text-muted-foreground">北京时间每天 {merged.syncTimes?.join("、")}。仅同步登录正常且订阅有效的母号，读取订阅、成员和邀请，不更改 Google 家庭组。</p>}
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="flex items-center justify-between">
               <Label>启用自动维护</Label>
               <Switch checked={merged.enabled} onCheckedChange={(v) => field("enabled", v)} />
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            {!subscribedOnly && <div className="grid grid-cols-2 gap-3">
               <div><Label className="text-xs">窗口开始</Label><Input type="time" value={merged.runWindowStart} onChange={(e) => field("runWindowStart", e.target.value)} className="mt-1" /></div>
               <div><Label className="text-xs">窗口结束</Label><Input type="time" value={merged.runWindowEnd} onChange={(e) => field("runWindowEnd", e.target.value)} className="mt-1" /></div>
               <div><Label className="text-xs">每轮上限</Label><Input type="number" min={1} max={100} value={merged.maxAccountsPerRun} onChange={(e) => field("maxAccountsPerRun", parseInt(e.target.value) || 1)} className="mt-1" /></div>
               <div><Label className="text-xs">冷却(分钟)</Label><Input type="number" min={5} value={merged.accountCooldownMinutes} onChange={(e) => field("accountCooldownMinutes", parseInt(e.target.value) || 60)} className="mt-1" /></div>
               <div><Label className="text-xs">同步阈值(分钟)</Label><Input type="number" min={60} value={merged.staleSyncThresholdMinutes} onChange={(e) => field("staleSyncThresholdMinutes", parseInt(e.target.value) || 1440)} className="mt-1" /></div>
               <div><Label className="text-xs">邀请超时(天)</Label><Input type="number" min={1} value={merged.inviteTimeoutDays} onChange={(e) => field("inviteTimeoutDays", parseInt(e.target.value) || 3)} className="mt-1" /></div>
-            </div>
+            </div>}
             <div className="space-y-2 pt-2 border-t">
               <p className="text-xs font-medium text-muted-foreground">执行步骤</p>
               <div className="flex items-center justify-between"><Label className="text-sm">同步家庭组</Label><Switch checked={merged.syncEnabled} onCheckedChange={(v) => field("syncEnabled", v)} /></div>
+              {!subscribedOnly && <>
               <div className="flex items-center justify-between"><Label className="text-sm">踢出到期成员</Label><Switch checked={merged.removeExpiredMembersEnabled} onCheckedChange={(v) => field("removeExpiredMembersEnabled", v)} /></div>
               <div className="flex items-center justify-between"><Label className="text-sm">取消超时邀请</Label><Switch checked={merged.cancelTimedOutInvitesEnabled} onCheckedChange={(v) => field("cancelTimedOutInvitesEnabled", v)} /></div>
               <div className="flex items-center justify-between"><Label className="text-sm">跨组去重</Label><Switch checked={merged.deduplicateMembersEnabled} onCheckedChange={(v) => field("deduplicateMembersEnabled", v)} /></div>
+              </>}
             </div>
             <Button onClick={saveConfig} disabled={saving || !hasDraft} className="w-full">
               {saving ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Save className="h-4 w-4 mr-2" />}保存配置
@@ -232,7 +252,7 @@ export default function SchedulerPage() {
                       return (
                         <TableRow key={task.id}>
                           <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{fmtTime(task.startedAt || task.createdAt)}</TableCell>
-                          <TableCell><Badge variant="outline" className="text-xs">{TYPE_LABELS[task.type] ?? task.type}</Badge></TableCell>
+                          <TableCell><Badge variant="outline" className="text-xs">{taskNames[task.type] ?? "其他任务"}</Badge></TableCell>
                           <TableCell className="text-xs">
                             {task.familyGroup?.groupName && <span>{task.familyGroup.groupName}</span>}
                             {email && <span className="text-muted-foreground"> · {email}</span>}

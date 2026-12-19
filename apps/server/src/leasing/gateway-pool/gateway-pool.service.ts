@@ -1,7 +1,7 @@
+import { LeasingCron, leasingBackgroundEnabled } from "../../shared/leasing-background";
 import { accountUsageRows } from "./account-usage";
 import { hasApiPrice } from "@gfa/shared";
 import { BadRequestException, Injectable, Logger, NotFoundException, OnApplicationBootstrap, OnModuleDestroy } from "@nestjs/common";
-import { Cron } from "@nestjs/schedule";
 import { nanoid } from "nanoid";
 
 import { PrismaService } from "../../shared/prisma/prisma.service";
@@ -94,6 +94,7 @@ export class GatewayPoolService implements OnApplicationBootstrap, OnModuleDestr
 
   /** 启动时后台补拉过期(超过 6 小时或从未同步)的母号模型列表,之后按 6h+随机 周期全量刷新。 */
   onApplicationBootstrap() {
+    if (!leasingBackgroundEnabled) return;
     void this.refreshAllModels(MODELS_REFRESH_BASE_MS).finally(() => this.scheduleModelsRefresh());
   }
 
@@ -235,7 +236,7 @@ export class GatewayPoolService implements OnApplicationBootstrap, OnModuleDestr
   /** 刷新单个母号的模型列表。托管时调用;10 分钟内刷新过则跳过,减少对上游的请求。 */
   async refreshModels(id: string, force = false): Promise<string[]> {
     const row = await this.mustGet(id);
-    if (!row.keyCipher) return parseModels(row.modelsJson);
+    if (!row.keyCipher || (!force && !leasingBackgroundEnabled)) return parseModels(row.modelsJson);
     if (!force && row.modelsSyncedAt && Date.now() - row.modelsSyncedAt.getTime() < 10 * 60_000) {
       return parseModels(row.modelsJson);
     }
@@ -305,7 +306,7 @@ export class GatewayPoolService implements OnApplicationBootstrap, OnModuleDestr
     return this.list();
   }
 
-  @Cron("0 */5 * * * *")
+  @LeasingCron("0 */5 * * * *")
   async scheduledRefresh() {
     try {
       await this.refreshAll(false);
@@ -373,7 +374,7 @@ export class GatewayPoolService implements OnApplicationBootstrap, OnModuleDestr
   async quotaSnapshot(id: string) {
     const row = await this.mustGet(id);
     const lastAttempt = row.lastSyncAt?.getTime() ?? 0;
-    if (row.enabled && row.keyCipher && Date.now() - lastAttempt > 30_000) {
+    if (leasingBackgroundEnabled && row.enabled && row.keyCipher && Date.now() - lastAttempt > 30_000) {
       let pending = this.usageRefreshes.get(id);
       if (!pending) {
         pending = this.syncUsage(id).finally(() => this.usageRefreshes.delete(id));

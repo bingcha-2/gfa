@@ -1,3 +1,8 @@
+import { oauthOutcome } from "../oauth-outcome";
+import {leaseWhere} from "../lease";
+import {acceptVerified, verifyFamilyInvitation} from "../family-invitation";
+import {activateMember} from "../activate-member";
+
 /**
  * Automation processor — handles OAuth and accept-invite tasks.
  *
@@ -13,18 +18,23 @@
  *   6. Release profile
  */
 
+import { scheduleJoinSync } from "../family-join-sync";
 import { Job, UnrecoverableError } from "bullmq";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import type { AutomationPayload } from "@gfa/shared";
 
 import { AdsPowerClient } from "../adspower-client";
 import { BrowserPool } from "../browser-pool";
 import { WorkerBrowser } from "../browser-context";
 import { TaskLogger } from "../task-logger";
+
+import { dissolveEmptyFamily, FamilyReview } from "../empty-family";
+import { handleReAuthLoop } from "../handle-reauth";
 import { gmailLogin, type LoginCredentials } from "../gmail-login";
 import { handleLoginResult } from "../handle-login-result";
 import { handlePhoneVerification, isVerificationPage } from "../phone-verification";
-import { generateTOTP, totpSecondsRemaining, currentTotpWindow, lastUsedTotpWindow, markTotpUsed } from "../totp";
+import { getConfiguredSmsUnlockCodes, hasSmsUnlockCodes, isSmsUnlockEligible, unlockWithSmsService } from "../sms-unlock";
+import { proxyAwareFetch } from "../egress";
 import { captureStepScreenshot } from "../screenshot-capture";
 
 /** Max time for the entire accept-invite flow (5 min), well under BullMQ lockDuration (10 min). */
@@ -50,9 +60,9 @@ const SCOPES = [
 ].join(" ");
 
 const FAMILY_URL = "https://families.google.com/families?hl=en";
-const FAMILY_DETAILS_URL = "https://myaccount.google.com/family/details?hl=en";
 
 export interface AutomationProcessorDeps {
+  syncQueue?: import("bullmq").Queue;
   prisma: PrismaClient;
   adspower: AdsPowerClient;
   pool: BrowserPool;
@@ -64,7 +74,7 @@ export async function processAutomation(
   deps: AutomationProcessorDeps
 ): Promise<void> {
   const { prisma, adspower, pool, workerId } = deps;
-  const { action, credentials, phones, profileId: requestedProfileId, keepBrowserOpenOnChallenge, source } = job.data;
+  const { action, credentials, phones, profileId: requestedProfileId, keepBrowserOpenOnChallenge, source, smsUnlockCode } = job.data;
   const taskId = job.data.taskId ?? job.id ?? job.name;
   const isRosettaAccountRepair = source === "rosetta-account-repair";
   const isRosettaAccountAutoImport = source === "rosetta-account-auto-import";
@@ -87,12 +97,15 @@ export async function processAutomation(
   // This prevents stalled-job retries from re-running a completed OAuth flow.
   const existing = await prisma.task.findUnique({
     where: { id: taskId },
-    select: { status: true },
+    select: { status: true, source: true },
   });
   if (
     existing &&
     (existing.status === "SUCCESS" || existing.status === "FAILED_FINAL" || existing.status === "MANUAL_REVIEW")
   ) {
+    if (existing.status === "SUCCESS" && existing.source === "console-family") {
+      await scheduleJoinSync(prisma, deps.syncQueue, logger);
+    }
     console.log(
       `[worker:${workerId}][task:${taskId}] Skipping — already ${existing.status}`
     );
@@ -122,13 +135,14 @@ export async function processAutomation(
 
     // Acquire profile + open AdsPower browser (retries other profiles on failure)
     const acquired = requestedProfileId
-      ? await pool.acquireSpecificAndOpen(workerId, accountLockKey, requestedProfileId, adspower)
-      : await pool.acquireAndOpen(workerId, accountLockKey, adspower);
+      ? await pool.acquireSpecificAndOpen(workerId, accountLockKey, requestedProfileId, adspower, undefined, credentials.email)
+      : await pool.acquireAndOpen(workerId, accountLockKey, adspower, { proxyEmail: credentials.email });
     profileId = acquired.profileId;
     stopHeartbeat = pool.startHeartbeat(profileId, accountLockKey, workerId);
     await logger.log(
       "INFO",
-      `[automation:${action}] Acquired profile ${profileId}`
+      `[automation:${action}] Acquired profile ${profileId}`,
+      { profileId, retained: Boolean(acquired.retained) },
     );
 
     await logger.updateStatus("RUNNING");
@@ -160,6 +174,32 @@ export async function processAutomation(
       );
     }
 
+    const persistedTaskRow = await prisma.task
+      .findUnique({
+        where: { id: taskId },
+        select: { familyGroupId: true, accountId: true, payload: true },
+      })
+      .catch(() => null);
+    let persistedPayload: Record<string, any> = {};
+    if (persistedTaskRow?.payload) {
+      try {
+        persistedPayload = JSON.parse(persistedTaskRow.payload) || {};
+      } catch {
+        persistedPayload = {};
+      }
+    }
+    const disableSmsUnlock =
+      job.data.disableSmsUnlock === true || persistedPayload.disableSmsUnlock === true;
+    const skipRtCapture =
+      job.data.skipRtCapture === true || persistedPayload.skipRtCapture === true;
+
+    const smsUnlockCodes = disableSmsUnlock
+      ? []
+      : [
+          ...getConfiguredSmsUnlockCodes(smsUnlockCode),
+          ...getConfiguredSmsUnlockCodes(),
+        ];
+
     // Step 1: Gmail login
     await logger.log("INFO", `Logging in as ${credentials.email}`);
     const captchaUnblockWaitMs = 10 * 60 * 1000; // 10 minutes for manual CAPTCHA
@@ -168,8 +208,10 @@ export async function processAutomation(
         ? captchaUnblockWaitMs
         : isRosettaAccountMaintenance
           ? ROSETTA_REPAIR_MANUAL_WAIT_MS
-          : 0,
-      skipPhoneChallengeManualWait: (isRosettaAccountMaintenance || isCaptchaUnblock) && Boolean(repairPhones?.length),
+          : undefined,
+      skipPhoneChallengeManualWait:
+        ((isRosettaAccountMaintenance || isCaptchaUnblock) && Boolean(repairPhones?.length)) ||
+        (smsUnlockCodes.length > 0 && Boolean(loginCreds.loginPassword)),
     });
 
     let verifiedPhoneRecord: { phoneNumber: string; countryCode: string; smsUrl: string } | undefined;
@@ -230,6 +272,34 @@ export async function processAutomation(
           "[repair]"
         );
         await logger.log("WARN", `[repair] Saved recovery phone failed: ${phoneResult.error || "unknown"}`);
+      }
+    }
+
+    if (
+      !loginResult.success &&
+      isSmsUnlockEligible(loginResult) &&
+      smsUnlockCodes.length > 0 &&
+      loginCreds.loginPassword
+    ) {
+      await logger.log(
+        "INFO",
+        `[sms-unlock] Login hit ${loginResult.reason}; attempting automatic SMS/QR unlock via dispatch service`
+      );
+      const savedChildRt = await prisma.agentAccount.findFirst({
+        where: { loginEmail: loginCreds.loginEmail.toLowerCase() },
+        select: { refreshToken: true },
+      }).then((r) => r?.refreshToken ?? null).catch(() => null);
+      const unlockResult = await unlockWithSmsService(loginCreds, logger, {
+        codes: smsUnlockCodes,
+        page,
+        refreshToken: savedChildRt,
+      });
+      if (unlockResult.resolved) {
+        await logger.log("INFO", "[sms-unlock] Retrying Google login after successful unlock");
+        loginResult = await gmailLogin(page, loginCreds, logger, {
+          manualChallengeWaitMs: 0,
+          skipPhoneChallengeManualWait: true,
+        });
       }
     }
 
@@ -294,115 +364,93 @@ export async function processAutomation(
         }
         await handleOAuth(page, loginCreds, logger, prisma, taskId, {
           verifiedPhone: verifiedPhoneRecord,
+          smsUnlockCodes,
         });
         break;
       case "accept-invite": {
-        // Wrap with overall timeout to prevent the task from running forever
-        // and exceeding BullMQ lockDuration (10 min).
-        // IMPORTANT: We must clear the timer after Promise.race resolves,
-        // otherwise the dangling setTimeout fires a reject() that becomes an
-        // unhandled promise rejection and can crash the Node.js process.
-        let acceptTimeoutHandle: ReturnType<typeof setTimeout>;
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          acceptTimeoutHandle = setTimeout(() => reject(new Error("ACCEPT_INVITE_TIMEOUT: exceeded 5 min")), ACCEPT_INVITE_TIMEOUT_MS)
+        const email=credentials.email.toLowerCase();
+        const expectedGroupId = job.data.familyTarget?.familyGroupId || persistedPayload.familyGroupId || persistedTaskRow?.familyGroupId || undefined;
+        const rows=await prisma.familyMember.findMany({
+          where:{
+            email,
+            status:"PENDING",
+            ...(expectedGroupId ? { familyGroupId: expectedGroupId } : {}),
+          },
+          include:{familyGroup:{include:{account:true}}},
+          take:2,
+        });
+        if(rows.length!==1) throw new FamilyReview("无法唯一确定邀请所属家庭组");
+        const group=rows[0].familyGroup;
+        if (
+          persistedPayload.motherEmail &&
+          group.account.loginEmail.trim().toLowerCase() !== String(persistedPayload.motherEmail).trim().toLowerCase()
+        ) {
+          throw new FamilyReview("待接受邀请的母号与预期不一致，已停止操作");
+        }
+        const acceptSignal = AbortSignal.timeout(ACCEPT_INVITE_TIMEOUT_MS);
+        await dissolveEmptyFamily(
+          page,
+          email,
+          async () => {
+            await handleReAuthLoop(page, { loginEmail: email, password: credentials.password, totpSecret: credentials.totpSecret }, logger, { logPrefix: "[dissolve-reauth]" });
+            return new URL(page.url()).origin !== "https://accounts.google.com";
+          },
+          () => verifyFamilyInvitation(page, email, group.account.loginEmail),
+          acceptSignal,
         );
-        let acceptResult: boolean;
-        try {
-          acceptResult = await Promise.race([
-            handleAcceptInvite(page, loginCreds, logger),
-            timeoutPromise,
-          ]);
-        } finally {
-          clearTimeout(acceptTimeoutHandle!);
+        const ok=await acceptVerified(page,email,group.account.loginEmail,()=>logger.checkCancelled(),acceptSignal,(level,msg)=>logger.log(level,msg));
+        if(!ok) throw new FamilyReview("待核对目标家庭组名单");
+        await logger.checkCancelled();
+        const existingChild = await prisma.agentAccount.findFirst({
+          where: { loginEmail: { equals: email, mode: "insensitive" }, archivedAt: null },
+          select: { id: true, refreshToken: true, health: true, status: true },
+        });
+        await prisma.$transaction(async tx=>{
+          await activateMember(tx,group.id,email);
+          await tx.agentAccount.updateMany({
+            where:{loginEmail:{equals:email,mode:"insensitive"},archivedAt:null,OR:[{motherGroupId:null},{motherGroupId:group.id}]},
+            data:{
+              familyGroupId:group.id,
+              motherGroupId:group.id,
+              motherAccountId:group.accountId,
+              autoCheckAt:new Date(),
+              autoCheckGroup:group.id,
+              ...(existingChild && ["REGISTERED","PHONE_VERIFIED"].includes(existingChild.status) ? {status:"IN_GROUP"} : {}),
+            },
+          });
+        });
+        const childNeedsRt =
+          !skipRtCapture &&
+          Boolean(credentials.password) &&
+          (!existingChild?.refreshToken || (existingChild.health as { google?: string } | null)?.google === "REAUTH");
+        if (childNeedsRt) {
+          await logger.log("INFO", `[accept-invite] 复用当前子号窗口顺手获取 Antigravity RT (${email})`);
+          await captureInlineOAuthToken(page, loginCreds, logger, prisma, {
+            role: "child",
+            targetId: existingChild?.id,
+            disableSmsUnlock,
+            targetGroupId: group.id,
+            taskId,
+          });
         }
-        // Only sync Order + FamilyMember status when accept-invite actually succeeded
-        if (acceptResult === true) {
-          await syncOrderAfterAccept(prisma, credentials.email, logger);
-
-          // ── Agent-account FamilyMember sync ──
-          // If this email belongs to an AgentAccount, upsert FamilyMember so the
-          // family group member list and availableSlots stay in sync with the
-          // order system's seat calculations.
-          try {
-            const agentAcc = await prisma.agentAccount.findUnique({
-              where: { loginEmail: credentials.email },
-              select: { id: true, familyGroupId: true, status: true },
-            });
-            if (agentAcc && agentAcc.familyGroupId) {
-              // Upsert FamilyMember
-              await prisma.familyMember.upsert({
-                where: {
-                  familyGroupId_email: {
-                    familyGroupId: agentAcc.familyGroupId,
-                    email: credentials.email.toLowerCase(),
-                  },
-                },
-                update: { status: "ACTIVE", joinedAt: new Date(), removedAt: null },
-                create: {
-                  familyGroupId: agentAcc.familyGroupId,
-                  email: credentials.email.toLowerCase(),
-                  role: "member",
-                  status: "ACTIVE",
-                  joinedAt: new Date(),
-                },
-              });
-              // Decrement available slots + increment member count
-              await prisma.familyGroup.update({
-                where: { id: agentAcc.familyGroupId },
-                data: {
-                  availableSlots: { decrement: 1 },
-                  memberCount: { increment: 1 },
-                },
-              }).catch(() => {});
-              // Update AgentAccount status
-              if (agentAcc.status !== "IN_GROUP" && agentAcc.status !== "UPLOADED") {
-                await prisma.agentAccount.update({
-                  where: { id: agentAcc.id },
-                  data: { status: "IN_GROUP" },
-                });
-              }
-              await logger.log("INFO",
-                `[accept-invite] Agent FamilyMember upserted for ${credentials.email} in group ${agentAcc.familyGroupId}`);
-            }
-          } catch (agentErr) {
-            await logger.log("WARN",
-              `[accept-invite] Agent FamilyMember sync failed (non-fatal): ${agentErr instanceof Error ? agentErr.message : String(agentErr)}`);
-          }
-        } else {
-          await logger.log("WARN", "accept-invite did not succeed — skipping Order/FamilyMember sync");
-        }
-
-        // ── Post-accept: proactive phone verification (if phones available) ──
-        // setTaskStatus=false: this is a bonus step, must NOT overwrite the accept-invite result.
-        // IMPORTANT: Wrapped in try-catch so a phone-verification failure does NOT
-        // propagate to the outer catch block and overwrite the accept-invite SUCCESS
-        // status with FAILED_RETRYABLE. The invite was already accepted — phone
-        // verification is best-effort only.
-        if (phones && phones.length > 0) {
-          try {
-            await logger.log("INFO", "[accept-invite] Starting proactive phone verification...");
-            await doProactivePhoneVerification(page, loginCreds, logger, prisma, taskId, phones, false);
-          } catch (pvErr) {
-            await logger.log("WARN",
-              `[accept-invite] Proactive phone verification failed (non-fatal): ${pvErr instanceof Error ? pvErr.message : String(pvErr)}`
-            );
-          }
-        }
+        await prisma.task.updateMany({
+          where:{id:taskId,status:"RUNNING",...leaseWhere(taskId)},
+          data:{status:"SUCCESS",operationKey:null,finishedAt:new Date()},
+        });
         break;
       }
       case "phone-verify": {
         // Dedicated phone verification flow
-        await handlePhoneVerifyAction(page, loginCreds, logger, prisma, taskId, phones);
+        await handlePhoneVerifyAction(page, loginCreds, logger, prisma, taskId, phones, smsUnlockCodes, disableSmsUnlock);
         break;
       }
     }
   } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
-
-    try {
-    } catch {
-      // noop
+    if (error instanceof FamilyReview) {
+      await logger.updateStatus("MANUAL_REVIEW", { code: error.code, message: error.message });
+      return;
     }
+    const errMsg = error instanceof Error ? error.message : String(error);
 
     if (manualRepairMode && profileId) {
       keepBrowserOpen = true;
@@ -449,6 +497,7 @@ export async function processAutomation(
         );
       } catch {}
       if (profileId) {
+        await adspower.holdForReview(profileId);
         watchManualRepairProfileClose({
           profileId,
           accountLockKey,
@@ -461,7 +510,7 @@ export async function processAutomation(
       return;
     }
     if (profileId) {
-      await adspower.closeProfile(profileId).catch(() => {});
+      await pool.closeOwned(profileId,workerId,adspower).catch(() => {});
       await pool.release(profileId, workerId).catch(() => {});
     }
     await pool.releaseAccount(accountLockKey, workerId).catch(() => {});
@@ -503,13 +552,14 @@ function watchManualRepairProfileClose(args: {
 
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, MANUAL_REPAIR_PROFILE_WATCH_INTERVAL_MS));
-      const status = await adspower.checkProfile(profileId).catch(() => ({ active: false }));
-      if (status.active) continue;
+      const status = await adspower.checkProfile(profileId).catch(() => null);
+      if (!status || status.active) continue;
 
       await logger.log(
         "INFO",
         `[automation] Manual repair profile ${profileId} is closed; releasing profile/account locks.`
       ).catch(() => {});
+      await adspower.finishReview(profileId).catch(() => {});
       await pool.release(profileId, workerId).catch((err: unknown) => {
         void logger.log("WARN", `[automation] Failed to release profile lock ${profileId}: ${err instanceof Error ? err.message : String(err)}`).catch(() => {});
       });
@@ -519,6 +569,7 @@ function watchManualRepairProfileClose(args: {
       return;
     }
 
+    await adspower.finishReview(profileId).catch(() => {});
     await logger.log(
       "WARN",
       `[automation] Manual repair profile ${profileId} watcher timed out; locks will expire by Redis TTL.`
@@ -578,6 +629,7 @@ async function doOAuthForToken(
     });
   });
 
+  try {
   await page.goto(oauthUrl, {
     waitUntil: "domcontentloaded",
     timeout: 60000,
@@ -697,7 +749,7 @@ async function doOAuthForToken(
       nowUrl.includes("/o/oauth2/")
     ) {
       const accountOption = page.locator(
-        `[data-email="${credentials.loginEmail}"]`
+        `[data-email="${credentials.loginEmail}"], [data-identifier="${credentials.loginEmail.toLowerCase()}"]`
       );
       if ((await accountOption.count()) > 0) {
         await accountOption.first().click();
@@ -705,14 +757,17 @@ async function doOAuthForToken(
         await page.waitForTimeout(3000);
         continue;
       }
-      const firstAccount = page.locator(
-        'ul li[role="presentation"], div[data-authuser], div.JDAKTe'
-      );
-      if ((await firstAccount.count()) > 0) {
-        await firstAccount.first().click();
-        await logger.log("INFO", "Selected first account from chooser");
-        await page.waitForTimeout(3000);
-        continue;
+      const anyTaggedAccount = page.locator("[data-email], [data-identifier]");
+      if ((await anyTaggedAccount.count()) === 0) {
+        const firstAccount = page.locator(
+          'ul li[role="presentation"], div[data-authuser], div.JDAKTe'
+        );
+        if ((await firstAccount.count()) === 1) {
+          await firstAccount.first().click();
+          await logger.log("INFO", "Selected sole untagged account from chooser");
+          await page.waitForTimeout(3000);
+          continue;
+        }
       }
     }
 
@@ -786,9 +841,10 @@ async function doOAuthForToken(
     await logger.log("DEBUG", `[oauth] No actionable elements found on page, body preview: ${pageBodyPreview.substring(0, 300)}`);
     await page.waitForTimeout(2000);
   }
-
-  // Clean up route handler
-  await page.unroute("**/oauth-callback**").catch(() => {});
+  } finally {
+    // Always clean up route handler even if navigation/loop throws
+    await page.unroute("**/oauth-callback**").catch(() => {});
+  }
 
   // Final URL check (fallback)
   if (!authCode) {
@@ -819,7 +875,7 @@ async function doOAuthForToken(
     grant_type: "authorization_code",
   });
 
-  const tokenResp = await fetch(OAUTH_TOKEN_URL, {
+  const tokenResp = await proxyAwareFetch(undefined, OAUTH_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: tokenParams.toString(),
@@ -832,6 +888,26 @@ async function doOAuthForToken(
   }
 
   const tokenData = await tokenResp.json();
+  if (tokenData.access_token) {
+    try {
+      const infoResp = await proxyAwareFetch(undefined, "https://www.googleapis.com/oauth2/v2/userinfo", {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (infoResp.ok) {
+        const info = (await infoResp.json()) as { email?: string };
+        if (info?.email && info.email.trim().toLowerCase() !== credentials.loginEmail.trim().toLowerCase()) {
+          await logger.log(
+            "WARN",
+            `[oauth] 身份校验失败：授权实际邮箱 (${info.email}) 与目标账号 (${credentials.loginEmail}) 不一致，拒绝保存 RT`,
+          );
+          return null;
+        }
+      }
+    } catch {
+      // Non-fatal network hiccup on userinfo; proceed with session verified earlier
+    }
+  }
   return {
     access_token: tokenData.access_token,
     refresh_token: tokenData.refresh_token ?? "",
@@ -852,6 +928,7 @@ async function handleOAuth(
   taskId: string,
   metadata: {
     verifiedPhone?: { phoneNumber: string; countryCode: string; smsUrl: string };
+    smsUnlockCodes?: string[];
   } = {}
 ): Promise<void> {
   await logger.log("INFO", "Starting Antigravity OAuth flow");
@@ -866,826 +943,274 @@ async function handleOAuth(
     return;
   }
 
-  // ── Probe cloudcode API to check for RESTRICTED_AGE ──
+  // ── Probe cloudcode API to check for RESTRICTED_AGE / VALIDATION_REQUIRED ──
   await logger.log("INFO", "[oauth] Probing cloudcode API for account restrictions...");
-  const probeResult = await probeCloudCodeAPI(token.access_token, logger);
+  let probeResult = await probeCloudCodeAPI(token.access_token, logger);
+  let smsUnlockUsed = false;
+  let smsUnlockCode: string | undefined;
+
+  if (
+    probeResult.needsVerification &&
+    (metadata.smsUnlockCodes?.length ?? 0) > 0 &&
+    (credentials.loginPassword || token.refresh_token)
+  ) {
+    await logger.log("INFO", `[oauth] VALIDATION_REQUIRED detected for ${credentials.loginEmail}; attempting automatic 2nd verification via sms-unlock (qr_rt preferred)`);
+    const unlockResult = await unlockWithSmsService(credentials, logger, {
+      codes: metadata.smsUnlockCodes,
+      page,
+      refreshToken: token.refresh_token,
+      validationUrl: probeResult.validationUrl,
+      reauth: async () => {
+        await handleReAuthLoop(
+          page,
+          { loginEmail: credentials.loginEmail, password: credentials.loginPassword, totpSecret: credentials.totpSecret },
+          logger,
+          { logPrefix: "[sms-unlock-reauth]" },
+        );
+        return new URL(page.url()).origin !== "https://accounts.google.com";
+      },
+    });
+    if (unlockResult.resolved) {
+      smsUnlockUsed = true;
+      smsUnlockCode = unlockResult.usedCode;
+      await logger.log("INFO", `[oauth] sms-unlock succeeded (code=${unlockResult.usedCode}); re-probing cloudcode API...`);
+      probeResult = await probeCloudCodeAPI(token.access_token, logger);
+      await logger.log("INFO", `[oauth] Post-unlock probe: needsVerification=${probeResult.needsVerification}, hasRestrictedAge=${Boolean(probeResult.hasRestrictedAge)}`);
+    } else {
+      await logger.log("WARN", `[oauth] sms-unlock did not resolve VALIDATION_REQUIRED: ${unlockResult.error ?? "unknown"}`);
+    }
+  }
 
   const isRestricted = probeResult.hasRestrictedAge === true;
 
   // Store result in task payload so client can retrieve it
+  const existingTaskMeta = await prisma.task
+    .findUnique({ where: { id: taskId }, select: { accountId: true, source: true, payload: true } })
+    .catch(() => null);
+  let priorPayload: Record<string, any> = {};
+  if (existingTaskMeta?.payload) {
+    try {
+      priorPayload = JSON.parse(existingTaskMeta.payload) || {};
+    } catch {
+      priorPayload = {};
+    }
+  }
   await prisma.task.update({
     where: { id: taskId },
     data: {
       payload: JSON.stringify({
         action: "oauth",
         email: credentials.loginEmail,
+        ...(priorPayload.motherEmail ? { motherEmail: priorPayload.motherEmail } : {}),
+        ...(priorPayload.accountRole ? { accountRole: priorPayload.accountRole } : {}),
+        ...(priorPayload.childAccountId ? { childAccountId: priorPayload.childAccountId } : {}),
         result: token,
         ...(metadata.verifiedPhone ? { phoneVerified: true, usedPhone: metadata.verifiedPhone } : {}),
+        ...(smsUnlockUsed ? { smsUnlockUsed: true, smsUnlockCode } : {}),
+        ...(probeResult.needsVerification ? { validationRequired: true } : {}),
         ...(isRestricted ? { restrictedAge: true } : {}),
         ...(probeResult.projectId ? { projectId: probeResult.projectId } : {}),
       }),
     },
   });
 
-  if (isRestricted) {
-    // RESTRICTED_AGE detected — mark as MANUAL_REVIEW, not SUCCESS
-    await logger.updateStatus("MANUAL_REVIEW", {
-      code: "RESTRICTED_AGE",
-      message: `Account ${credentials.loginEmail} has RESTRICTED_AGE — token obtained but account has age restrictions`,
-    });
-    await logger.log("WARN", `[oauth] ${credentials.loginEmail} has RESTRICTED_AGE — marked as MANUAL_REVIEW`);
+  const outcome = oauthOutcome(probeResult);
+  if (outcome.review) {
+    await logger.updateStatus("MANUAL_REVIEW", outcome.review);
+    await logger.log("WARN", `[oauth] ${outcome.review.code} — marked as MANUAL_REVIEW`);
   } else {
     await logger.updateStatus("SUCCESS");
     await logger.log("INFO", `OAuth completed for ${credentials.loginEmail}`);
   }
 
-  // ── Auto-capture to AgentAccount ──
+  // ── Auto-capture to AgentAccount / Account (with automatic AGY + paidTier probe scheduling) ──
   try {
     if (token.refresh_token) {
-      const agentAcc = await prisma.agentAccount.findFirst({ where: { loginEmail: credentials.loginEmail } });
-      if (agentAcc) {
-        // If restricted, don't upgrade status; if normal, upgrade REGISTERED → PHONE_VERIFIED
-        const newStatus = isRestricted
-          ? agentAcc.status
-          : (agentAcc.status === "REGISTERED" ? "PHONE_VERIFIED" : agentAcc.status);
-        await prisma.agentAccount.update({
-          where: { id: agentAcc.id },
-          data: {
-            refreshToken: token.refresh_token,
-            tokenObtainedAt: new Date(),
-            status: newStatus as any,
-            lastTaskId: taskId,
-          },
+      const explicitRole = priorPayload.accountRole as "mother" | "child" | undefined;
+      if (explicitRole !== "mother") {
+        const agentAcc = await prisma.agentAccount.findFirst({
+          where: priorPayload.childAccountId
+            ? { id: String(priorPayload.childAccountId) }
+            : { loginEmail: { equals: credentials.loginEmail, mode: "insensitive" } },
         });
-        await logger.log("INFO", `[agent-account] Token captured for ${credentials.loginEmail}, status → ${newStatus}${isRestricted ? ' (RESTRICTED_AGE)' : ''}`);
+        if (agentAcc && agentAcc.loginEmail.trim().toLowerCase() === credentials.loginEmail.trim().toLowerCase()) {
+          const newStatus =
+            agentAcc.status === "IN_GROUP" || agentAcc.status === "UPLOADED"
+              ? agentAcc.status
+              : outcome.accountStatus(agentAcc.status);
+          await prisma.agentAccount.update({
+            where: { id: agentAcc.id },
+            data: {
+              refreshToken: token.refresh_token,
+              tokenObtainedAt: new Date(),
+              status: newStatus,
+              health: Prisma.DbNull,
+              autoCheckAt: new Date(),
+              lastTaskId: taskId,
+            },
+          });
+          await logger.log("INFO", `[agent-account] Token captured for ${credentials.loginEmail}, status → ${newStatus}${isRestricted ? ' (RESTRICTED_AGE)' : ''}`);
+        }
+      }
+      if (explicitRole !== "child" && existingTaskMeta?.source !== "agent-account") {
+        const motherAcc = await prisma.account.findFirst({
+          where: existingTaskMeta?.accountId
+            ? { id: existingTaskMeta.accountId }
+            : { loginEmail: { equals: credentials.loginEmail, mode: "insensitive" } },
+          select: { id: true, loginEmail: true, tokenStatus: true },
+        });
+        if (motherAcc && motherAcc.loginEmail.trim().toLowerCase() === credentials.loginEmail.trim().toLowerCase()) {
+          await prisma.account.update({
+            where: { id: motherAcc.id },
+            data: {
+              refreshToken: token.refresh_token,
+              tokenObtainedAt: new Date(),
+              tokenStatus: motherAcc.tokenStatus ?? "unused",
+              health: Prisma.DbNull,
+            },
+          });
+          await logger.log("INFO", `[account] Token captured for mother ${credentials.loginEmail}`);
+        }
       }
     }
   } catch { /* best-effort, don't fail the task */ }
 }
 
-// ============================================================
-// Re-auth helper — handles password & TOTP re-authentication
-// during the accept-invite flow (Google may require it after
-// navigating to family pages or clicking Join/Leave).
-// ============================================================
-
-async function handleReAuth(
-  page: import("playwright").Page,
-  credentials: LoginCredentials,
-  logger: TaskLogger
-): Promise<boolean> {
-  const url = page.url();
-
-  // Password re-auth
-  if (url.includes("challenge/pwd") || url.includes("signin/challenge")) {
-    const pwdInput = page.locator(
-      'input[type="password"]:not([aria-hidden="true"]):not([name="hiddenPassword"])'
-    );
-    if (credentials.loginPassword && (await pwdInput.count()) > 0) {
-      await pwdInput.first().fill(credentials.loginPassword);
-      await logger.log("INFO", "[accept-invite] Re-auth: password submitted");
-      const nextBtn = page.locator(
-        'button[type="submit"], button[jsname="LgbsSe"], #passwordNext button'
-      );
-      if ((await nextBtn.count()) > 0) {
-        await nextBtn.first().evaluate((el: HTMLElement) => el.click());
-      } else {
-        await page.keyboard.press("Enter");
-      }
-      await page.waitForTimeout(4000);
-      await page.waitForLoadState("domcontentloaded").catch(() => {});
-      return true;
-    }
-  }
-
-  // TOTP re-auth
-  if (url.includes("challenge/totp")) {
-    if (!credentials.totpSecret) {
-      await logger.log("WARN", "[accept-invite] TOTP challenge but no totpSecret configured");
-      return false;
-    }
-    const curWin = currentTotpWindow();
-    if (curWin <= lastUsedTotpWindow()) {
-      const remaining = totpSecondsRemaining();
-      await page.waitForTimeout((remaining + 1) * 1000);
-    } else {
-      const remaining = totpSecondsRemaining();
-      if (remaining < 8) {
-        await page.waitForTimeout((remaining + 1) * 1000);
-      }
-    }
-    const totpInput = page.locator(
-      'input[type="tel"], input[type="text"][name="totpPin"], input[name="Pin"]'
-    );
-    if ((await totpInput.count()) > 0) {
-      const code = generateTOTP(credentials.totpSecret!);
-      await totpInput.first().fill(code);
-      await logger.log("INFO", `[accept-invite] Re-auth: TOTP submitted (${code.substring(0, 2)}****)`);
-      markTotpUsed();
-      const nextBtn = page.locator(
-        'button[type="submit"], #totpNext, div[id="totpNext"] button, ' +
-        'button[jsname="LgbsSe"], div[role="button"][jsname="LgbsSe"]'
-      );
-      if ((await nextBtn.count()) > 0) {
-        await nextBtn.first().evaluate((el: HTMLElement) => el.click());
-      } else {
-        await page.keyboard.press("Enter");
-      }
-      await page.waitForTimeout(4000);
-      await page.waitForLoadState("domcontentloaded").catch(() => {});
-      return true;
-    }
-  }
-
-  // Challenge selection page — try to pick TOTP
-  if (url.includes("challenge/selection") && credentials.totpSecret) {
-    const totpOption = page.locator(
-      'div[data-challengetype="6"], li[data-challengetype="6"], ' +
-      'button[data-challengetype="6"]'
-    );
-    if ((await totpOption.count()) > 0) {
-      await totpOption.first().click();
-      await logger.log("INFO", "[accept-invite] Re-auth: selected TOTP from challenge selection");
-      await page.waitForTimeout(3000);
-      return true;
-    }
-  }
-
-  return false;
-}
-
-// ============================================================
-// Accept invite handler
-// ============================================================
-
-export async function handleAcceptInvite(
-  page: import("playwright").Page,
-  credentials: LoginCredentials,
-  logger: TaskLogger
-): Promise<boolean> {
-  await logger.log("INFO", "Starting accept-invite flow");
-
-  /** Force English on any Google page — only call at major navigation points */
-  async function ensureEnglish() {
-    try {
-      const url = new URL(page.url());
-      if (
-        url.hostname.includes("google") &&
-        url.searchParams.get("hl") !== "en"
-      ) {
-        url.searchParams.set("hl", "en");
-        await page.goto(url.toString(), {
-          waitUntil: "domcontentloaded",
-          timeout: 15000,
-        });
-        await page.waitForTimeout(1500);
-      }
-    } catch {}
-  }
-
-  /**
-   * Check URL for re-auth challenges and handle them.
-   * Returns true if a re-auth was performed (caller should re-check page state).
-   */
-  async function checkAndHandleReAuth(): Promise<boolean> {
-    const url = page.url();
-    if (
-      url.includes("challenge/pwd") ||
-      url.includes("challenge/totp") ||
-      url.includes("challenge/selection") ||
-      url.includes("signin/challenge")
-    ) {
-      return handleReAuth(page, credentials, logger);
-    }
-    return false;
-  }
-
-  // ── Navigate to family page ──
-  await logger.log("INFO", "Navigating to Google Family");
-  await page.goto(FAMILY_URL, {
-    waitUntil: "domcontentloaded",
-    timeout: 30000,
-  });
-  await page.waitForTimeout(2000);
-  await page
-    .waitForLoadState("networkidle", { timeout: 10000 })
-    .catch(() => {});
-  await ensureEnglish();
-
-  // Handle re-auth if Google redirected to a challenge page
-  for (let ra = 0; ra < 3; ra++) {
-    if (!(await checkAndHandleReAuth())) break;
-    await ensureEnglish();
-  }
-
-  // ── Check if already in a family — leave first ──
-  const rawPageText = (await page.textContent("body").catch(() => "")) ?? "";
-  const lowerText = rawPageText.toLowerCase();
-  await logger.log("INFO", `Family page text (first 300 chars): ${lowerText.slice(0, 300)}`);
-
-  const IN_FAMILY_KEYWORDS = [
-    "family member", "leave family", "your family", "you're a member",
-    "you are a member", "family group members",
-    "家庭成员", "家庭群组", "退出家庭", "家庭组成员", "离开家庭",
-    "家庭成員", "退出家庭群組", "離開家庭",
-    "ファミリーメンバー", "ファミリーグループ",
-    "가족 그룹", "가족 구성원",
-    "thành viên gia đình", "nhóm gia đình",
-  ];
-
-  const NOT_IN_FAMILY_KEYWORDS = [
-    "join a family", "create a family", "get started", "no family group",
-    "加入家庭", "创建家庭", "创建一个家庭群组",
-    "加入", "建立家庭",
-    "ファミリーグループに参加", "ファミリーを作成",
-    "가족 그룹에 참여", "가족 그룹 만들기",
-    "tham gia nhóm gia đình", "tạo nhóm gia đình",
-  ];
-
-  const matchesInFamily = IN_FAMILY_KEYWORDS.some((kw) => lowerText.includes(kw.toLowerCase()));
-  const matchesNotInFamily = NOT_IN_FAMILY_KEYWORDS.some((kw) => lowerText.includes(kw.toLowerCase()));
-  const alreadyInFamily = matchesInFamily && !matchesNotInFamily;
-
-  await logger.log("INFO",
-    `Family detection: inFamily=${matchesInFamily}, notInFamily=${matchesNotInFamily}, verdict=${alreadyInFamily ? "IN_FAMILY" : "NOT_IN_FAMILY"}`
-  );
-
-  if (alreadyInFamily) {
-    await logger.log("INFO", "Already in a family group — attempting to leave...");
-
-    await page.goto(FAMILY_DETAILS_URL, {
-      waitUntil: "domcontentloaded",
-      timeout: 30000,
-    });
-    await page.waitForTimeout(2000);
-    await ensureEnglish();
-
-    // Handle re-auth when navigating to family details
-    for (let ra = 0; ra < 3; ra++) {
-      if (!(await checkAndHandleReAuth())) break;
-      await ensureEnglish();
-    }
-
-    const LEAVE_KEYWORDS = [
-      "Leave family group", "Leave", "leave family",
-      "退出家庭群組", "退出家庭群组", "退出", "離開家庭群組", "离开家庭",
-      "Leave group", "脱退",
-      "ファミリーグループから脱退", "脱退する",
-      "가족 그룹 나가기", "나가기",
-      "Rời nhóm gia đình", "Rời khỏi",
-    ];
-    const leaveBtnSelectors = LEAVE_KEYWORDS.flatMap((kw) => [
-      `button:has-text("${kw}")`,
-      `a:has-text("${kw}")`,
-      `div[role="button"]:has-text("${kw}")`,
-      `span:has-text("${kw}")`,
-    ]);
-
-    const leaveBtn = page.locator(leaveBtnSelectors.join(", "));
-    const leaveCount = await leaveBtn.count();
-    await logger.log("INFO", `Found ${leaveCount} leave button(s)`);
-
-    if (leaveCount > 0) {
-      for (let i = 0; i < Math.min(leaveCount, 3); i++) {
-        const btnText = await leaveBtn.nth(i).textContent().catch(() => "?");
-        await logger.log("INFO", `Leave button ${i}: "${btnText?.trim()}"`);
-      }
-
-      await leaveBtn.first().evaluate((el: HTMLElement) => el.click());
-      await logger.log("INFO", "Clicked Leave button");
-      await page.waitForTimeout(3000);
-
-      // Handle re-auth that may appear after clicking Leave
-      // Google often redirects to a challenge page or shows a password/TOTP overlay
-      for (let ra = 0; ra < 5; ra++) {
-        const currentUrl = page.url();
-        await logger.log("DEBUG", `[leave-family] Re-auth check ${ra + 1}, URL: ${currentUrl}`);
-
-        // Check URL-based re-auth (redirect to challenge page)
-        if (await checkAndHandleReAuth()) {
-          await logger.log("INFO", `[leave-family] Re-auth handled (round ${ra + 1})`);
-          await page.waitForTimeout(3000);
-          continue;
-        }
-
-        // Also check for inline password field that Google sometimes shows as an overlay
-        const inlinePwd = page.locator(
-          'input[type="password"]:visible'
-        );
-        if (credentials.loginPassword && (await inlinePwd.count()) > 0) {
-          await inlinePwd.first().fill(credentials.loginPassword);
-          await logger.log("INFO", "[leave-family] Filled inline password field");
-          // Try to click a submit/next button near it
-          const inlineSubmit = page.locator(
-            'button[type="submit"], button[jsname="LgbsSe"], ' +
-            'div[role="button"][jsname="LgbsSe"], #passwordNext button'
-          );
-          if ((await inlineSubmit.count()) > 0) {
-            await inlineSubmit.first().evaluate((el: HTMLElement) => el.click());
-          } else {
-            await page.keyboard.press("Enter");
-          }
-          await logger.log("INFO", "[leave-family] Inline password submitted");
-          await page.waitForTimeout(4000);
-          continue;
-        }
-
-        // Check for inline TOTP field
-        if (credentials.totpSecret) {
-          const inlineTotp = page.locator(
-            'input[type="tel"]:visible, input[name="totpPin"]:visible, input[name="Pin"]:visible'
-          );
-           if ((await inlineTotp.count()) > 0) {
-            const curWin2 = currentTotpWindow();
-            if (curWin2 <= lastUsedTotpWindow()) {
-              const remaining = totpSecondsRemaining();
-              await page.waitForTimeout((remaining + 1) * 1000);
-            } else {
-              const remaining = totpSecondsRemaining();
-              if (remaining < 8) {
-                await page.waitForTimeout((remaining + 1) * 1000);
-              }
-            }
-            const code = generateTOTP(credentials.totpSecret!);
-            await inlineTotp.first().fill(code);
-            await logger.log("INFO", `[leave-family] Inline TOTP submitted (${code.substring(0, 2)}****)`);
-            markTotpUsed();
-            const inlineSubmit = page.locator(
-              'button[type="submit"], #totpNext, div[id="totpNext"] button, ' +
-              'button[jsname="LgbsSe"], div[role="button"][jsname="LgbsSe"]'
-            );
-            if ((await inlineSubmit.count()) > 0) {
-              await inlineSubmit.first().evaluate((el: HTMLElement) => el.click());
-            } else {
-              await page.keyboard.press("Enter");
-            }
-            await page.waitForTimeout(4000);
-            continue;
-          }
-        }
-
-        break; // No re-auth detected
-      }
-
-      // Confirm leave dialog — Google shows a confirmation popup
-      await page.waitForTimeout(2000);
-      const CONFIRM_LEAVE_KEYWORDS = [
-        "Leave", "Confirm", "Yes", "OK", "Continue",
-        "退出", "確認", "确认", "是", "好",
-        "確定", "続ける", "はい",
-        "나가기", "확인", "예",
-        "Rời khỏi", "Xác nhận", "Có",
-      ];
-      const confirmSelectors = CONFIRM_LEAVE_KEYWORDS.flatMap((kw) => [
-        `button:has-text("${kw}")`,
-        `div[role="button"]:has-text("${kw}")`,
-      ]);
-
-      const confirmBtn = page.locator(confirmSelectors.join(", "));
-      for (let i = 0; i < 5; i++) {
-        // Also check for re-auth between confirm attempts
-        if (await checkAndHandleReAuth()) {
-          await logger.log("INFO", `[leave-family] Re-auth during confirm (attempt ${i + 1})`);
-          await page.waitForTimeout(3000);
-          continue;
-        }
-
-        // If URL no longer contains "family/leave", the leave was processed
-        const currentUrl = page.url();
-        if (!currentUrl.includes("family/leave") && !currentUrl.includes("challenge")) {
-          await logger.log("INFO", `[leave-family] URL changed away from leave page: ${currentUrl} — leave likely succeeded`);
-          break;
-        }
-
-        const confirmCount = await confirmBtn.count();
-        if (confirmCount > 0) {
-          const btnText = await confirmBtn.last().textContent().catch(() => "?");
-          await confirmBtn.last().evaluate((el: HTMLElement) => el.click());
-          await logger.log("INFO", `Confirmed leave (attempt ${i + 1}), clicked: "${btnText?.trim()}"`);
-          await page.waitForTimeout(3000);
-        } else {
-          await logger.log("DEBUG", `[leave-family] No confirm button found (attempt ${i + 1})`);
-          break;
-        }
-      }
-
-      // Verify: reload family page and check
-      await page.waitForTimeout(3000);
-      await page.goto(FAMILY_URL, {
-        waitUntil: "domcontentloaded",
-        timeout: 30000,
-      });
-      await page.waitForTimeout(3000);
-      await ensureEnglish();
-
-      const verifyText = ((await page.textContent("body").catch(() => "")) ?? "").toLowerCase();
-      const stillInFamily = IN_FAMILY_KEYWORDS.some((kw) => verifyText.includes(kw.toLowerCase()));
-      const nowNotInFamily = NOT_IN_FAMILY_KEYWORDS.some((kw) => verifyText.includes(kw.toLowerCase()));
-
-      // Also check for pending invitation on the page — if an invitation is visible,
-      // the leave was successful (we left the old group and can see the new invite).
-      const INVITATION_KEYWORDS = [
-        "view invitation", "invitation", "you've been invited",
-        "join", "accept invitation", "accept",
-        "查看邀请", "邀请", "已邀请你",
-        "招待", "招待状を表示",
-        "초대", "초대장 보기",
-        "lời mời", "xem lời mời",
-      ];
-      const hasInvitation = INVITATION_KEYWORDS.some((kw) => verifyText.includes(kw.toLowerCase()));
-
-      if (stillInFamily && !nowNotInFamily && !hasInvitation) {
-        await logger.log("ERROR", "Leave family FAILED — still in family group after all attempts");
-        await logger.updateStatus("FAILED_RETRYABLE", {
-          code: "LEAVE_FAMILY_FAILED",
-          message: "Could not leave existing family group — Google may require manual password/2FA confirmation",
-        });
-        return false;
-      } else if (hasInvitation) {
-        await logger.log("INFO", "Successfully left family group ✓ (pending invitation detected on page)");
-      } else {
-        await logger.log("INFO", "Successfully left family group ✓");
-      }
-    } else {
-      await logger.log("WARN", "Could not find Leave button. Continuing with accept flow...");
-      await page.goto(FAMILY_URL, {
-        waitUntil: "domcontentloaded",
-        timeout: 30000,
-      });
-      await page.waitForTimeout(2000);
-      await ensureEnglish();
-    }
-  }
-
-  // ── Ensure English before looking for invitation ──
-  await ensureEnglish();
-
-  // ── Look for pending invitation ──
-  await logger.log("INFO", "Looking for pending invitation");
-
-  const INVITE_KEYWORDS = [
-    "View invitation",
-    "Join",
-    "Accept",
-    "Accept invitation",
-    "查看邀请",
-    "加入",
-    "接受",
-    // Japanese
-    "招待状を表示", "参加", "承諾",
-    // Korean
-    "초대장 보기", "가입", "수락",
-    // Vietnamese
-    "Xem lời mời", "Tham gia", "Chấp nhận",
-  ];
-  const inviteSelectors = INVITE_KEYWORDS.flatMap((kw) => [
-    `button:has-text("${kw}")`,
-    // Filter out member cards which are <a> tags to specific member IDs
-    `a:not([href*="member/g"]):has-text("${kw}")`,
-    `div[role="button"]:has-text("${kw}")`,
-    `div[role="link"]:has-text("${kw}")`,
-  ]);
-
-  let inviteFound = false;
-
-  // Approach 1: families page
-  const joinBtn = page.locator(inviteSelectors.join(", "));
-  if ((await joinBtn.count()) > 0) {
-    await joinBtn.first().click();
-    inviteFound = true;
-    await logger.log("INFO", "Clicked invite button on families page");
-    await page.waitForTimeout(2000);
-    await ensureEnglish();
-  }
-
-  // Approach 2: family details page
-  if (!inviteFound) {
-    await page.goto(FAMILY_DETAILS_URL, {
-      waitUntil: "domcontentloaded",
-      timeout: 30000,
-    });
-    await page.waitForTimeout(2000);
-    await ensureEnglish();
-
-    const joinBtn2 = page.locator(inviteSelectors.join(", "));
-    if ((await joinBtn2.count()) > 0) {
-      await joinBtn2.first().click();
-      inviteFound = true;
-      await logger.log("INFO", "Clicked invite button on details page");
-      await page.waitForTimeout(2000);
-      await ensureEnglish();
-    }
-  }
-
-  // Approach 3: Gmail
-  if (!inviteFound) {
-    await logger.log("INFO", "No invite button found, checking Gmail");
-    await page.goto("https://mail.google.com/mail/u/0/#inbox", {
-      waitUntil: "domcontentloaded",
-      timeout: 30000,
-    });
-    await page.waitForTimeout(4000);
-
-    const familyEmail = page.locator(
-      [
-        'tr:has-text("family group")',
-        'tr:has-text("family")',
-        'div[role="row"]:has-text("family")',
-      ].join(", ")
-    );
-    if ((await familyEmail.count()) > 0) {
-      await familyEmail.first().click();
-      await page.waitForTimeout(3000);
-
-      const acceptLink = page.locator(
-        [
-          'a:has-text("Accept")',
-          'a:has-text("Join")',
-          'a[href*="families.google.com"]',
-        ].join(", ")
-      );
-      if ((await acceptLink.count()) > 0) {
-        const href = await acceptLink.first().getAttribute("href");
-        if (href) {
-          await page.goto(href, {
-            waitUntil: "domcontentloaded",
-            timeout: 30000,
-          });
-          await page.waitForTimeout(2000);
-          await ensureEnglish();
-          inviteFound = true;
-          await logger.log("INFO", "Opened invitation link from email");
-        }
-      }
-    }
-  }
-
-  if (!inviteFound) {
-    await logger.updateStatus("FAILED_FINAL", {
-      code: "NO_INVITATION",
-      message: "No pending family invitation found",
-    });
-    return false;
-  }
-
-  // ── Handle confirmation dialogs (with re-auth awareness) ──
-  await logger.log("INFO", "Confirming invitation");
-
-  const SUCCESS_MARKERS = [
-    "Welcome to the family",
-    "You joined",
-    "You're now part of",
-    "Leave family group",
-    "已加入",
-    "家庭成员",
-    "家庭成員",
-    // Japanese
-    "ファミリーグループから脱退",
-    // Korean
-    "가족 그룹 나가기",
-    // Vietnamese
-    "Rời nhóm gia đình",
-  ];
-
-  for (let confirmRound = 0; confirmRound < 5; confirmRound++) {
-    await page.waitForTimeout(2000);
-
-    // Check for re-auth challenges FIRST
-    const reAuthed = await checkAndHandleReAuth();
-    if (reAuthed) {
-      await logger.log("INFO", `[accept-invite] Re-auth handled in confirm round ${confirmRound + 1}`);
-      await ensureEnglish();
-      continue; // Retry this round after re-auth
-    }
-
-    const bodyText = (await page.textContent("body").catch(() => "")) ?? "";
-
-    // Success check
-    if (SUCCESS_MARKERS.some((m) => bodyText.includes(m))) {
-      await logger.log("INFO", "Success — invitation accepted!");
-      break;
-    }
-
-    const CONFIRM_KEYWORDS = [
-      "Confirm",
-      "Join family group",
-      "Join family",
-      "Join",
-      "Accept invitation",
-      "Accept",
-      "Yes",
-      "Continue",
-      "确认",
-      "加入",
-      "接受",
-      "继续",
-      // Japanese
-      "参加する", "参加", "承諾", "確認", "はい",
-      // Korean
-      "가족 그룹 가입하기", "가입", "수락", "확인", "예",
-      // Vietnamese
-      "Tham gia nhóm gia đình", "Tham gia", "Chấp nhận", "Xác nhận", "Có",
-    ];
-    const confirmSelectors = CONFIRM_KEYWORDS.flatMap((kw) => [
-      // Priority 1: Real buttons
-      `button:has-text("${kw}")`,
-      // Priority 2: Links that are NOT member detail cards
-      `a:not([href*="member/g"]):has-text("${kw}")`,
-      `div[role="button"]:has-text("${kw}")`,
-    ]);
-    const confirmBtn = page.locator(confirmSelectors.join(", "));
-
-    if ((await confirmBtn.count()) > 0) {
-      await confirmBtn.first().evaluate((el: HTMLElement) => el.click());
-      await logger.log(
-        "INFO",
-        `Clicked confirm button (round ${confirmRound + 1})`
-      );
-      await page.waitForTimeout(2000);
-      await ensureEnglish();
-    } else if (confirmRound >= 2) {
-      await logger.log("WARN", `No confirm button found after ${confirmRound + 1} rounds — stopping`);
-      break;
-    }
-  }
-
-  // ── Verify success ──
-  await page.goto(FAMILY_DETAILS_URL, {
-    waitUntil: "domcontentloaded",
-    timeout: 30000,
-  });
-  await page.waitForTimeout(2000);
-  await ensureEnglish();
-
-  // Handle re-auth on verification page
-  for (let ra = 0; ra < 3; ra++) {
-    if (!(await checkAndHandleReAuth())) break;
-    await ensureEnglish();
-  }
-
-  const verifyText = (await page.textContent("body").catch(() => "")) ?? "";
-  const isMember =
-    verifyText.includes(credentials.loginEmail) ||
-    verifyText.includes("Family member") ||
-    verifyText.includes("Leave family group") ||
-    SUCCESS_MARKERS.some((m) => verifyText.includes(m));
-
-  if (isMember) {
-    await logger.updateStatus("SUCCESS");
-    await logger.log("INFO", "Successfully joined family group!");
-    return true;
-  } else {
-    // Don't mark as SUCCESS when we can't verify membership
-    await logger.updateStatus("FAILED_RETRYABLE", {
-      code: "MEMBERSHIP_UNVERIFIED",
-      message: "Invite flow completed but could not verify family membership",
-    });
-    await logger.log(
-      "WARN",
-      "Invite flow completed but membership could not be verified — marked as FAILED_RETRYABLE"
-    );
-    return false;
-  }
-}
-
-
-
-// ============================================================
-// Post-accept sync: update Order + FamilyMember status
-// ============================================================
-
 /**
- * After accept-invite succeeds, find the Order and FamilyMember records
- * for the accepted email and update them to COMPLETED / ACTIVE.
- *
- * Uses case-insensitive email matching for robustness.
+ * Capture Antigravity OAuth refresh_token inside an ALREADY authenticated browser window
+ * (reusing hot Google cookies right after family sync or invite acceptance — zero second login).
+ * Gracefully no-ops in lightweight mocked unit tests where `page.route` is absent.
  */
-async function syncOrderAfterAccept(
+export async function captureInlineOAuthToken(
+  page: import("playwright").Page,
+  credentials: LoginCredentials,
+  logger: TaskLogger,
   prisma: PrismaClient,
-  email: string,
-  logger: TaskLogger
-): Promise<void> {
-  const normalized = email.trim().toLowerCase();
-
+  opts: {
+    role?: "mother" | "child";
+    targetId?: string;
+    disableSmsUnlock?: boolean;
+    targetGroupId?: string;
+    taskId?: string;
+  } = {},
+): Promise<{
+  captured: boolean;
+  refreshToken?: string;
+  needsVerification?: boolean;
+  restrictedAge?: boolean;
+}> {
+  if (!page || typeof (page as any).route !== "function" || !credentials.loginPassword) {
+    return { captured: false };
+  }
   try {
-    // Update Order: only JOIN type, INVITE_SENT / WAIT_USER_ACCEPT / TASK_QUEUED → COMPLETED
-    // Use findFirst + update to avoid accidentally marking multiple orders
-    const latestOrder = await prisma.order.findFirst({
-      where: {
-        userEmail: normalized,
-        orderType: "JOIN",
-        status: { in: ["INVITE_SENT", "WAIT_USER_ACCEPT", "TASK_QUEUED"] },
-      },
-      orderBy: { updatedAt: "desc" },
-      select: { id: true },
-    });
+    await logger.log("INFO", `[inline-oauth] 在当前已登录窗口内顺手获取 RT (${credentials.loginEmail})`);
+    const token = await doOAuthForToken(page, credentials, logger);
+    if (!token?.refresh_token) {
+      await logger.log("WARN", `[inline-oauth] 未能在同窗口内提取到 refresh_token (${credentials.loginEmail})`);
+      return { captured: false };
+    }
 
-    let updatedCount = 0;
-    if (latestOrder) {
-      await prisma.order.update({
-        where: { id: latestOrder.id },
-        data: {
-          status: "COMPLETED",
-          resultMessage: "Member accepted invite (auto-detected by accept-invite automation)",
+    let probeResult = await probeCloudCodeAPI(token.access_token, logger);
+    const smsCodes = opts.disableSmsUnlock ? [] : getConfiguredSmsUnlockCodes();
+    if (probeResult.needsVerification && smsCodes.length > 0) {
+      await logger.log("INFO", `[inline-oauth] 检测到 VALIDATION_REQUIRED，自动尝试 qr_rt 二验解锁 (${credentials.loginEmail})`);
+      const unlockResult = await unlockWithSmsService(credentials, logger, {
+        codes: smsCodes,
+        page,
+        refreshToken: token.refresh_token,
+        validationUrl: probeResult.validationUrl,
+        reauth: async () => {
+          await handleReAuthLoop(
+            page,
+            {
+              loginEmail: credentials.loginEmail,
+              password: credentials.loginPassword,
+              totpSecret: credentials.totpSecret,
+            },
+            logger,
+            { logPrefix: "[inline-oauth-reauth]" },
+          );
+          return new URL(page.url()).origin !== "https://accounts.google.com";
         },
       });
-      updatedCount = 1;
+      if (unlockResult.resolved) {
+        probeResult = await probeCloudCodeAPI(token.access_token, logger);
+      }
     }
 
-    // Case-insensitive fallback
-    if (updatedCount === 0) {
-      await prisma.$executeRawUnsafe(
-        `UPDATE "Order" SET status = 'COMPLETED',
-           resultMessage = 'Member accepted invite (auto-detected by accept-invite automation)',
-           updatedAt = datetime('now')
-         WHERE LOWER(userEmail) = ?
-           AND orderType = 'JOIN'
-           AND status IN ('INVITE_SENT','WAIT_USER_ACCEPT','TASK_QUEUED')
-         LIMIT 1`,
-        normalized
-      ).catch(() => {});
+    const outcome = oauthOutcome(probeResult);
+    if (opts.role !== "mother") {
+      const agentAcc = await prisma.agentAccount.findFirst({
+        where: {
+          archivedAt: null,
+          ...(opts.targetId
+            ? { id: opts.targetId }
+            : { loginEmail: { equals: credentials.loginEmail, mode: "insensitive" } }),
+        },
+      });
+      if (agentAcc && agentAcc.loginEmail.trim().toLowerCase() === credentials.loginEmail.trim().toLowerCase()) {
+        const keepGroupStatus =
+          agentAcc.status === "IN_GROUP" || agentAcc.status === "UPLOADED"
+            ? agentAcc.status
+            : outcome.accountStatus(agentAcc.status);
+        await prisma.agentAccount.update({
+          where: { id: agentAcc.id },
+          data: {
+            refreshToken: token.refresh_token,
+            tokenObtainedAt: new Date(),
+            status: keepGroupStatus,
+            autoCheckAt: new Date(),
+            autoCheckGroup: opts.targetGroupId ?? agentAcc.motherGroupId ?? agentAcc.familyGroupId,
+            ...(opts.taskId ? { lastTaskId: opts.taskId } : {}),
+          },
+        });
+        await logger.log("INFO", `[inline-oauth] 子号 RT 已同窗保存并排入 AG/Ultra 自动实测 (${credentials.loginEmail})`);
+      }
     }
 
-    if (updatedCount > 0) {
-      await logger.log("INFO", `Order status synced to COMPLETED for ${email}`);
+    if (opts.role !== "child") {
+      const motherAcc = await prisma.account.findFirst({
+        where: {
+          archivedAt: null,
+          ...(opts.targetId
+            ? { id: opts.targetId }
+            : { loginEmail: { equals: credentials.loginEmail, mode: "insensitive" } }),
+        },
+        select: { id: true, loginEmail: true, tokenStatus: true },
+      });
+      if (motherAcc && motherAcc.loginEmail.trim().toLowerCase() === credentials.loginEmail.trim().toLowerCase()) {
+        await prisma.account.update({
+          where: { id: motherAcc.id },
+          data: {
+            refreshToken: token.refresh_token,
+            tokenObtainedAt: new Date(),
+            tokenStatus: motherAcc.tokenStatus ?? "unused",
+            health: Prisma.DbNull,
+          },
+        });
+        await logger.log("INFO", `[inline-oauth] 母号 RT 已同窗保存并排入 AG/Ultra 自动实测 (${credentials.loginEmail})`);
+      }
     }
 
-    // Update FamilyMember: PENDING → ACTIVE
-    // Only set joinedAt if it's not already set — preserve original invite timestamp
-    const memberUpdate = await prisma.familyMember.updateMany({
-      where: {
-        email: normalized,
-        status: "PENDING",
-      },
-      data: {
-        status: "ACTIVE",
-      },
-    });
-
-    // Also set joinedAt for records that don't have one yet
-    if (memberUpdate.count > 0) {
-      await prisma.$executeRawUnsafe(
-        `UPDATE FamilyMember SET joinedAt = datetime('now'), updatedAt = datetime('now')
-         WHERE LOWER(email) = ? AND status = 'ACTIVE' AND joinedAt IS NULL`,
-        normalized
-      ).catch(() => {});
-    }
-
-    // Case-insensitive fallback for FamilyMember
-    if (memberUpdate.count === 0) {
-      await prisma.$executeRawUnsafe(
-        `UPDATE FamilyMember SET status = 'ACTIVE', updatedAt = datetime('now')
-         WHERE LOWER(email) = ? AND status = 'PENDING'`,
-        normalized
-      ).catch(() => {});
-      // Set joinedAt only if not already set
-      await prisma.$executeRawUnsafe(
-        `UPDATE FamilyMember SET joinedAt = datetime('now'), updatedAt = datetime('now')
-         WHERE LOWER(email) = ? AND status = 'ACTIVE' AND joinedAt IS NULL`,
-        normalized
-      ).catch(() => {});
-    }
-
-    if (memberUpdate.count > 0) {
-      await logger.log("INFO", `FamilyMember status synced to ACTIVE for ${email}`);
-    }
-
-    // ── Auto-update AgentAccount status to IN_GROUP ──
-    try {
-      await prisma.$executeRawUnsafe(
-        `UPDATE AgentAccount SET status = 'IN_GROUP', updatedAt = datetime('now') WHERE LOWER(loginEmail) = LOWER(?)`,
-        email
-      );
-    } catch { /* best-effort */ }
+    return {
+      captured: true,
+      refreshToken: token.refresh_token,
+      needsVerification: probeResult.needsVerification,
+      restrictedAge: Boolean(probeResult.hasRestrictedAge),
+    };
   } catch (err) {
-    // Non-fatal: accept-invite itself succeeded, DB sync is best-effort
-    await logger.log("WARN",
-      `Post-accept DB sync failed for ${email}: ${err instanceof Error ? err.message : String(err)}`
+    await logger.log(
+      "WARN",
+      `[inline-oauth] 同窗获取 RT 异常（不影响主任务结果）: ${err instanceof Error ? err.message : String(err)}`,
     );
+    return { captured: false };
   }
 }
 
 // ============================================================
-// Shared proactive phone verification logic
-// Used by both accept-invite (post-accept) and phone-verify
-// ============================================================
-
-/**
- * Proactively check if a Google account requires phone verification by
- * probing the cloudcode API with an OAuth token. If VALIDATION_REQUIRED
- * is returned, extract the validation_url and complete verification in Playwright.
- *
- * Flow:
- *   1. OAuth consent → get access_token (browser is already logged in, fast)
- *   2. Call cloudcode-pa.googleapis.com/v1internal:generateContent with token
- *   3. If 403 + VALIDATION_REQUIRED → extract validation_url from error body
- *   4. Open validation_url in Playwright → phone verification
- *   5. If 200 or non-validation 403 → account doesn't need verification
- *
- * @param setTaskStatus  If true, set the task to SUCCESS/FAILED_FINAL.
- *                       Pass false when called as a sub-step (e.g. accept-invite).
- */
-async function doProactivePhoneVerification(
+// Only used for an explicit phone verification task. Accepting a family
+// invitation never starts verification or sends a generation request.
+async function performPhoneVerification(
   page: import("playwright").Page,
   credentials: LoginCredentials,
   logger: TaskLogger,
@@ -2173,9 +1698,7 @@ async function closePhoneVerificationBrowser(
  * Call cloudcode-pa.googleapis.com to check if the account needs validation.
  * Returns { needsVerification, validationUrl, projectId } based on the API response.
  *
- * Two-step flow (matches Cockpit's wakeup_verification):
- *   1. loadCodeAssist → get project_id (+ auto-onboard if needed)
- *   2. streamGenerateContent → real generation probe to trigger VALIDATION_REQUIRED
+ * Only invoked by an explicit phone verification request. Never generate model traffic.
  */
 async function probeCloudCodeAPI(
   accessToken: string,
@@ -2183,8 +1706,6 @@ async function probeCloudCodeAPI(
 ): Promise<{ needsVerification: boolean; hasRestrictedAge?: boolean; validationUrl?: string; projectId?: string }> {
   // ── Constants matching Cockpit ──
   const LOAD_UA = "antigravity/1.21.6 windows/amd64 google-api-nodejs-client/10.3.0";
-  const STREAM_UA = "antigravity";
-  const CLOUD_CODE_UA = "antigravity/1.21.6 windows/amd64";
   const METADATA = {
     ideName: "antigravity",
     ideType: "ANTIGRAVITY",
@@ -2209,7 +1730,7 @@ async function probeCloudCodeAPI(
   const loadCodeAssistBases = [DAILY, PROD, SANDBOX];
   for (const base of loadCodeAssistBases) {
     try {
-      const loadResp = await fetch(`${base}/v1internal:loadCodeAssist`, {
+      const loadResp = await proxyAwareFetch(undefined, `${base}/v1internal:loadCodeAssist`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2289,7 +1810,7 @@ async function probeCloudCodeAPI(
               };
               // For GcpTos accounts, onboard on prod endpoint
               const onboardBase = isGcpTos ? PROD : base;
-              const onboardResp = await fetch(`${onboardBase}/v1internal:onboardUser`, {
+              const onboardResp = await proxyAwareFetch(undefined, `${onboardBase}/v1internal:onboardUser`, {
                 method: "POST",
                 headers: onboardHeaders,
                 body: JSON.stringify({ tierId, metadata: METADATA }),
@@ -2305,7 +1826,7 @@ async function probeCloudCodeAPI(
                   if (!opName) break;
                   await logger.log("DEBUG", `[phone-verify] onboardUser polling: ${opName}`);
                   await new Promise(r => setTimeout(r, 500));
-                  const pollResp = await fetch(`${onboardBase}/v1internal/${opName}`, {
+                  const pollResp = await proxyAwareFetch(undefined, `${onboardBase}/v1internal/${opName}`, {
                     method: "GET",
                     headers: onboardHeaders,
                     signal: AbortSignal.timeout(15000),
@@ -2338,276 +1859,97 @@ async function probeCloudCodeAPI(
     }
   }
 
-  // ★ If RESTRICTED_AGE was detected and no project_id → account definitely needs verification
-  if (!projectId && hasRestrictedAge) {
-    await logger.log("INFO", "[phone-verify] No project_id + RESTRICTED_AGE → account needs phone verification (will try fallback probes)");
-    // Try fallback probes (fetchUserInfo, fetchAvailableModels, streamGenerateContent)
-    // to get a validation_url. These may work without a projectId.
-  } else if (!projectId) {
-    await logger.log("WARN", "[phone-verify] Could not get project_id — cannot probe, assuming no verification needed");
-    return { needsVerification: false };
-  } else if (!hasRestrictedAge) {
-    // loadCodeAssist succeeded with a project_id and NO VALIDATION_REQUIRED/RESTRICTED_AGE
-    // → account is verified, no need for fallback probes
-    await logger.log("INFO", `[phone-verify] loadCodeAssist OK — account verified (project: ${projectId})`);
-    return { needsVerification: false, projectId };
-  } else {
-    // Has project_id but also has RESTRICTED_AGE → need deeper probe
-    await logger.log("INFO", `[phone-verify] Got project_id ${projectId} but RESTRICTED_AGE present — running fallback probes`);
-  }
-
-  // ── Step 1.5: fetchUserInfo → the LS calls this on startup to check verification status ──
-  // API: cloudcode-pa.googleapis.com/v1internal:fetchUserInfo
-  // Also used as fallback when RESTRICTED_AGE is detected but no VALIDATION_REQUIRED yet
-  // This is the API the Antigravity LS calls first — it returns user verification state
-  const userInfoBases = isGcpTos ? [PROD, DAILY] : [DAILY, PROD];
-  for (const base of userInfoBases) {
-    try {
-      const uiResp = await fetch(`${base}/v1internal:fetchUserInfo`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${accessToken}`,
-          "User-Agent": CLOUD_CODE_UA,
-          "Accept-Encoding": "gzip",
-        },
-        body: JSON.stringify({}),
-        signal: AbortSignal.timeout(15000),
-      });
-      const uiText = await uiResp.text();
-      await logger.log("DEBUG", `[phone-verify] fetchUserInfo ${uiResp.status} at ${base}: ${uiText.substring(0, 2000)}`);
-
-      if (uiResp.status === 403) {
-        // Check for VALIDATION_REQUIRED in the 403 response
-        if (uiText.includes("VALIDATION_REQUIRED") || uiText.includes("validation_url")) {
-          await logger.log("INFO", "[phone-verify] fetchUserInfo 403 → VALIDATION_REQUIRED!");
-          const validationUrl = extractValidationUrl(uiText);
-          return { needsVerification: true, validationUrl: validationUrl ?? undefined, projectId };
-        }
-        await logger.log("INFO", `[phone-verify] fetchUserInfo 403 (possibly verification required)`);
-        // Even without explicit VALIDATION_REQUIRED, a 403 on fetchUserInfo is suspicious
-        const validationUrl = extractValidationUrl(uiText);
-        return { needsVerification: true, validationUrl: validationUrl ?? undefined, projectId };
-      }
-
-      if (uiResp.ok) {
-        // Check response body for verification-related fields
-        try {
-          const uiData = JSON.parse(uiText);
-          // Look for any verification/validation flags in the response
-          const hasValidation = uiText.includes("validation") || uiText.includes("verification") || uiText.includes("VALIDATION");
-          if (hasValidation) {
-            await logger.log("INFO", `[phone-verify] fetchUserInfo contains validation-related data`);
-          }
-        } catch {}
-        await logger.log("INFO", "[phone-verify] fetchUserInfo 200 — proceeding to model check");
-        break;
-      }
-    } catch (err) {
-      await logger.log("DEBUG", `[phone-verify] fetchUserInfo error at ${base}: ${err}`);
-      continue;
-    }
-  }
-
-  // ── Step 2: fetchAvailableModels → check 403 ──
-  // GcpTos → prod first; else → daily first (matches resolve_cloud_code_base_url)
-  const probeBases = isGcpTos ? [PROD, DAILY, SANDBOX] : [DAILY, PROD, SANDBOX];
-
-  for (const base of probeBases) {
-    try {
-      const resp = await fetch(`${base}/v1internal:fetchAvailableModels`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${accessToken}`,
-          "User-Agent": CLOUD_CODE_UA,
-          "Accept-Encoding": "gzip",
-        },
-        body: JSON.stringify({}),
-        signal: AbortSignal.timeout(15000),
-      });
-
-      const respText = await resp.text();
-      await logger.log("DEBUG", `[phone-verify] fetchModels ${resp.status} at ${base}: ${respText.substring(0, 500)}`);
-
-      if (resp.status === 403) {
-        if (respText.includes("VALIDATION_REQUIRED") || respText.includes("validation_url")) {
-          await logger.log("INFO", "[phone-verify] fetchModels 403 VALIDATION_REQUIRED!");
-          const validationUrl = extractValidationUrl(respText);
-          return { needsVerification: true, validationUrl: validationUrl ?? undefined, projectId };
-        }
-        await logger.log("WARN", `[phone-verify] fetchModels 403 (not VALIDATION_REQUIRED)`);
-        return { needsVerification: false, projectId };
-      }
-
-      if (resp.ok) {
-        // fetchAvailableModels returned 200 — account not blocked at model listing level.
-        // Proceed to streamGenerateContent for definitive check.
-        await logger.log("INFO", "[phone-verify] fetchModels 200 — proceeding to generation probe");
-        break;
-      }
-
-      if (resp.status === 429 || resp.status >= 500) continue;
-      // 401, 404, etc. — break
-      break;
-    } catch (err) {
-      await logger.log("DEBUG", `[phone-verify] fetchModels error at ${base}: ${err}`);
-      continue;
-    }
-  }
-
-  // ── Step 3: streamGenerateContent → definitive VALIDATION_REQUIRED check ──
-  // Model name: "gemini-3-flash" confirmed from Cockpit's modelNames.ts / antigravityModels.ts
-  const sessionId = `${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
-  const probeBody = {
-    project: projectId || "bamboo-precept-lgxtn",
-    requestId: `agent/antigravity/probe/${Date.now()}`,
-    model: "gemini-3-flash",
-    userAgent: "antigravity",
-    requestType: "agent",
-    request: {
-      contents: [{ role: "user", parts: [{ text: "hi" }] }],
-      session_id: sessionId,
-      systemInstruction: {
-        parts: [{ text: "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding." }],
-      },
-      generationConfig: { temperature: 0, maxOutputTokens: 1 },
-    },
-  };
-
-  for (const base of probeBases) {
-    try {
-      const resp = await fetch(`${base}/v1internal:streamGenerateContent?alt=sse`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${accessToken}`,
-          "User-Agent": STREAM_UA,
-          "Accept-Encoding": "gzip",
-        },
-        body: JSON.stringify(probeBody),
-        signal: AbortSignal.timeout(30000),
-      });
-
-      const respText = await resp.text();
-      await logger.log("DEBUG", `[phone-verify] generateContent ${resp.status} at ${base}: ${respText.substring(0, 500)}`);
-
-      if (resp.ok) {
-        if (hasRestrictedAge) {
-          // ★ RESTRICTED_AGE accounts may pass generateContent but have other
-          // restrictions. Return needsVerification=false (don't trigger phone flow)
-          // but flag hasRestrictedAge so the caller can mark it separately.
-          await logger.log("INFO", "[phone-verify] generateContent 200 but RESTRICTED_AGE present — marking as restricted");
-          return { needsVerification: false, hasRestrictedAge: true, projectId };
-        }
-        await logger.log("INFO", "[phone-verify] generateContent 200 — account verified OK");
-        return { needsVerification: false, projectId };
-      }
-
-      if (resp.status === 403) {
-        if (respText.includes("VALIDATION_REQUIRED") || respText.includes("validation_url")) {
-          await logger.log("INFO", "[phone-verify] generateContent 403 VALIDATION_REQUIRED!");
-          const validationUrl = extractValidationUrl(respText);
-          return { needsVerification: true, validationUrl: validationUrl ?? undefined, projectId };
-        }
-        await logger.log("WARN", `[phone-verify] generateContent 403 (not VALIDATION_REQUIRED): ${respText.substring(0, 200)}`);
-        return { needsVerification: false, projectId };
-      }
-
-      if (resp.status === 401) {
-        await logger.log("WARN", "[phone-verify] generateContent 401 — token expired");
-        return { needsVerification: false, projectId };
-      }
-
-      // 500 responses may contain VALIDATION_REQUIRED buried in the error body
-      // (Google returns 500 INTERNAL when the account needs age/phone verification
-      //  but the server also has a transient error processing the code assist request)
-      if (resp.status >= 500) {
-        if (respText.includes("VALIDATION_REQUIRED") || respText.includes("validation_url")) {
-          await logger.log("INFO", `[phone-verify] generateContent ${resp.status} contains VALIDATION_REQUIRED!`);
-          const validationUrl = extractValidationUrl(respText);
-          return { needsVerification: true, validationUrl: validationUrl ?? undefined, projectId };
-        }
-        await logger.log("DEBUG", `[phone-verify] generateContent ${resp.status}, trying next endpoint`);
-        continue;
-      }
-
-      // 404/429 → try next endpoint
-      if (resp.status === 404 || resp.status === 429) {
-        await logger.log("DEBUG", `[phone-verify] generateContent ${resp.status}, trying next endpoint`);
-        continue;
-      }
-
-      await logger.log("INFO", `[phone-verify] generateContent ${resp.status} — not blocked`);
-      return { needsVerification: false, projectId };
-    } catch (err) {
-      await logger.log("DEBUG", `[phone-verify] generateContent error at ${base}: ${err}`);
-      continue;
-    }
-  }
-
-  await logger.log("WARN", "[phone-verify] All generateContent endpoints failed");
-  if (hasRestrictedAge) {
-    await logger.log("INFO", "[phone-verify] All probes failed but RESTRICTED_AGE present — account needs verification");
-    return { needsVerification: true, projectId };
-  }
+  if (hasRestrictedAge) throw new FamilyReview("账号存在年龄限制，请在官方客户端核实");
+  if (!projectId) throw new FamilyReview("未确认服务资格，已停止验证");
   return { needsVerification: false, projectId };
 }
 
-/**
- * Extract validation_url from a Google API error response body.
- * Matches the extraction logic in Antigravity-Manager's token_manager.rs.
- */
-function extractValidationUrl(errorText: string): string | null {
-  try {
-    const parsed = JSON.parse(errorText);
-
-    // Structured path: error.details[].metadata.validation_url
-    const details = parsed?.error?.details;
-    if (Array.isArray(details)) {
-      for (const detail of details) {
-        const url = detail?.metadata?.validation_url || detail?.metadata?.appeal_url;
-        if (url && typeof url === "string") {
-          return url.replace(/\\u0026/g, "&");
-        }
-      }
-    }
-
-    // Top-level fallback
-    if (parsed?.validation_url) {
-      return String(parsed.validation_url).replace(/\\u0026/g, "&");
-    }
-  } catch {
-    // Not JSON — try regex
-  }
-
-  // Regex fallback: any Google accounts URL
-  const urlMatch = errorText.match(/https:\/\/accounts\.google\.com\/[^\s"'\\]+/);
-  if (urlMatch) {
-    return urlMatch[0].replace(/\\u0026/g, "&");
-  }
-
-  return null;
-}
-
-// ============================================================
-// Dedicated phone verification handler
-// ============================================================
-
-/**
- * Handle the dedicated phone-verify action.
- */
 async function handlePhoneVerifyAction(
   page: import("playwright").Page,
   credentials: LoginCredentials,
   logger: TaskLogger,
   prisma: PrismaClient,
   taskId: string,
-  phones?: import("@gfa/shared").PhoneInfo[]
+  phones?: import("@gfa/shared").PhoneInfo[],
+  smsUnlockCodes?: string[],
+  disableSmsUnlock = false,
 ): Promise<void> {
   await logger.log("INFO", "Starting dedicated phone verification flow");
 
+  const effectiveSmsCodes = disableSmsUnlock
+    ? []
+    : (smsUnlockCodes && smsUnlockCodes.length > 0)
+      ? smsUnlockCodes
+      : getConfiguredSmsUnlockCodes();
+
   if (!phones || phones.length === 0) {
+    if (!disableSmsUnlock && (effectiveSmsCodes.length > 0 || hasSmsUnlockCodes())) {
+      const email = credentials.loginEmail.toLowerCase();
+      const savedRt = await prisma.agentAccount.findFirst({
+        where: { loginEmail: email },
+        select: { refreshToken: true },
+      }).then((r) => r?.refreshToken ?? null).catch(() => null);
+
+      let validationUrl: string | undefined;
+      let accessToken: string | null = null;
+      if (savedRt) {
+        try {
+          const tokRes = await proxyAwareFetch(undefined, "https://oauth2.googleapis.com/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              client_id: OAUTH_CLIENT_ID,
+              client_secret: OAUTH_CLIENT_SECRET,
+              grant_type: "refresh_token",
+              refresh_token: savedRt.trim(),
+            }).toString(),
+            signal: AbortSignal.timeout(15_000),
+          });
+          const tokData = (await tokRes.json().catch(() => ({}))) as { access_token?: string };
+          if (tokData.access_token) {
+            accessToken = tokData.access_token;
+            const probe = await probeCloudCodeAPI(accessToken, logger);
+            if (!probe.needsVerification) {
+              await logger.log("INFO", `[phone-verify] ${email} already verified (no VALIDATION_REQUIRED)`);
+              await logger.updateStatus("SUCCESS");
+              return;
+            }
+            validationUrl = probe.validationUrl;
+          }
+        } catch (err) {
+          await logger.log("WARN", `[phone-verify] Pre-unlock RT probe failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      await logger.log("INFO", `[phone-verify] No phone pool configured; using sms-unlock (qr_rt preferred) for ${email}`);
+      const unlockResult = await unlockWithSmsService(credentials, logger, {
+        codes: effectiveSmsCodes,
+        page,
+        refreshToken: savedRt,
+        validationUrl,
+        reauth: async () => {
+          await handleReAuthLoop(
+            page,
+            { loginEmail: credentials.loginEmail, password: credentials.loginPassword, totpSecret: credentials.totpSecret },
+            logger,
+            { logPrefix: "[phone-verify-reauth]" },
+          );
+          return new URL(page.url()).origin !== "https://accounts.google.com";
+        },
+      });
+
+      if (unlockResult.resolved) {
+        await logger.log("INFO", `[phone-verify] sms-unlock (${unlockResult.inputType}) succeeded for ${email}`);
+        await logger.updateStatus("SUCCESS");
+        return;
+      }
+      await logger.updateStatus("FAILED_FINAL", {
+        code: unlockResult.timedOut ? "VERIFICATION_STATUS_UNKNOWN" : "SMS_UNLOCK_FAILED",
+        message: unlockResult.error || "SMS unlock failed",
+      });
+      return;
+    }
+
     await logger.updateStatus("FAILED_FINAL", {
       code: "NO_PHONES",
       message: "No phone numbers provided for verification",
@@ -2615,6 +1957,6 @@ async function handlePhoneVerifyAction(
     return;
   }
 
-  await doProactivePhoneVerification(page, credentials, logger, prisma, taskId, phones, true);
+  await performPhoneVerification(page, credentials, logger, prisma, taskId, phones, true);
 }
 

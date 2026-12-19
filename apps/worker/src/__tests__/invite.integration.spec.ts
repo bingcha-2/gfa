@@ -60,7 +60,7 @@ vi.mock("../browser-context", () => {
       locator: (selector: string) => {
         return mkLoc(selector, permanentlyAbsent(selector));
       },
-      evaluate: async () => ++evaluateCalls === 1
+      evaluate: async (fn:unknown) => String(fn).includes("lowerTarget") ? "12345" : ++evaluateCalls === 1
         ? 0
         : "Your family invitation was sent successfully. ".repeat(4),
       screenshot: async () => Buffer.from(""),

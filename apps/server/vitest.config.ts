@@ -10,7 +10,7 @@ export default defineConfig({
     hookTimeout: 30000,
     fileParallelism: false,
     env: {
-      DATABASE_URL: `file:${resolve(__dirname, "../../prisma/test.db")}`,
+      DATABASE_URL: process.env.DATABASE_URL?.match("/gfa_test(?:[?]|$)") ? process.env.DATABASE_URL : "postgresql://localhost:1/gfa_test",
       BCAI_ACCOUNT_SHARE_CAPACITY: "4"
     }
   },

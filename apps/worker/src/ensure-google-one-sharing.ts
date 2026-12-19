@@ -12,6 +12,7 @@
  * or the UI changes, the function logs a warning and returns without throwing.
  */
 
+import { sameAccount } from "./empty-family";
 import type { Page } from "playwright";
 import type { TaskLogger } from "./task-logger";
 
@@ -38,10 +39,11 @@ export interface GoogleOneSharingResult {
 
 export async function ensureGoogleOneSharing(
   page: Page,
-  logger: TaskLogger
+  logger: TaskLogger,
+  expectedEmail?: string,
 ): Promise<GoogleOneSharingResult> {
   try {
-    return await _ensureGoogleOneSharing(page, logger);
+    return await _ensureGoogleOneSharing(page, logger, expectedEmail);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await logger.log("WARN", `[google-one-sharing] Non-fatal error: ${msg}`);
@@ -51,37 +53,28 @@ export async function ensureGoogleOneSharing(
 
 async function _ensureGoogleOneSharing(
   page: Page,
-  logger: TaskLogger
+  logger: TaskLogger,
+  expectedEmail?: string,
 ): Promise<GoogleOneSharingResult> {
   await logger.log("INFO", "[google-one-sharing] Checking Google One family sharing status");
 
   // Navigate to settings page
   await page.goto(GOOGLE_ONE_SETTINGS_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
-  // Wait for sharing toggle to render (or 3s fallback)
-  const earlyToggleSel = SHARING_TOGGLE_LABELS
-    .map(label => `button[role="switch"][aria-label="${label}"]`)
-    .join(", ");
-  await Promise.race([
-    page.locator(earlyToggleSel).first()
-      .waitFor({ state: "visible", timeout: 3000 }).catch(() => {}),
-    page.waitForTimeout(3000),
-  ]);
-
-  const currentUrl = page.url();
-
-  // Detect no-subscription: if redirected away from settings (e.g. to /about or /u/0/)
-  // or the settings page has no subscription section
-  if (!currentUrl.includes("one.google.com")) {
-    await logger.log("WARN", "[google-one-sharing] Redirected away from Google One — no subscription?");
-    return { alreadyEnabled: false, activated: false, noSubscription: true };
+  if (new URL(page.url()).origin !== "https://one.google.com") {
+    throw new Error("Google One 设置页跳转异常");
   }
-
-  // Find the "Share Google One with family" toggle by aria-label
   const toggleSel = SHARING_TOGGLE_LABELS
     .map(label => `button[role="switch"][aria-label="${label}"]`)
     .join(", ");
-
   const toggle = page.locator(toggleSel).first();
+  // The settings section can be collapsed, and a new family may take time to appear.
+  await toggle.waitFor({ state: "attached", timeout: 20000 }).catch(() => {});
+  if (expectedEmail && !await toggle.count()) {
+    // Google One sometimes serves the pre-creation settings on the first load.
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
+    await toggle.waitFor({ state: "attached", timeout: 20000 }).catch(() => {});
+  }
+  if (expectedEmail) await sameAccount(page, expectedEmail);
 
   // Check if the page loaded but has no toggle (no subscription)
   if ((await toggle.count()) === 0) {
@@ -98,18 +91,12 @@ async function _ensureGoogleOneSharing(
     return { alreadyEnabled: true, activated: false, noSubscription: false };
   }
 
-  // Click the toggle to enable sharing
+  if (ariaChecked !== "false") throw new Error("无法确认共享开关状态");
   await logger.log("INFO", "[google-one-sharing] Enabling family sharing toggle...");
-  // Scroll toggle into visible viewport first
-  await toggle.scrollIntoViewIfNeeded();
-  await page.waitForTimeout(800);
-  // Use normal click (not force) so Angular events fire properly
-  try {
-    await toggle.click({ timeout: 5_000 });
-  } catch {
-    // Fallback: JS click via evaluate
-    await toggle.evaluate((el) => (el as HTMLElement).click());
-  }
+  // Recheck before clicking so a slow update cannot turn sharing off.
+  await toggle.evaluate(el => {
+    if (el.getAttribute("aria-checked") === "false") (el as HTMLElement).click();
+  });
   await page.waitForTimeout(3000);
   await page.waitForLoadState("domcontentloaded").catch(() => {});
 
@@ -118,14 +105,9 @@ async function _ensureGoogleOneSharing(
   const ariaCheckedImmediate = await toggle.getAttribute("aria-checked").catch(() => null);
   await logger.log("INFO", `[google-one-sharing] After click: aria-checked="${ariaCheckedImmediate}"`);
 
-  if (ariaCheckedImmediate === "true") {
-    await logger.log("INFO", "[google-one-sharing] ✅ Google One family sharing successfully activated");
-    return { alreadyEnabled: false, activated: true, noSubscription: false };
-  }
-
   // If still OFF: look for a confirmation modal/dialog (restrict to dialog scope!)
   const dialog = page.locator('[role="dialog"], [role="alertdialog"]').first();
-  if ((await dialog.count()) > 0) {
+  if (await dialog.isVisible()) {
     const confirmBtn = dialog.locator([
       'button:has-text("Turn on")',
       'button:has-text("Enable")',
@@ -144,9 +126,11 @@ async function _ensureGoogleOneSharing(
     }
   }
 
-  // Final verify — re-query the toggle to avoid stale element reference after modal
+  // A local switch change alone does not prove that Google saved it.
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
+  if (expectedEmail) await sameAccount(page, expectedEmail);
   const toggleAfter = page.locator(toggleSel).first();
-  const ariaCheckedAfter = await toggleAfter.getAttribute("aria-checked").catch(() => null);
+  const ariaCheckedAfter = await toggleAfter.getAttribute("aria-checked", { timeout: 20000 }).catch(() => null);
   await logger.log("INFO", `[google-one-sharing] Final aria-checked="${ariaCheckedAfter}"`);
 
   if (ariaCheckedAfter === "true") {

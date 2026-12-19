@@ -571,7 +571,7 @@ export async function readClaudeOrganizationsViaSessionKey(opts: {
     let page: Page;
     if (opts.adspowerProfileId) {
       const host = process.env.ADSPOWER_HOST || "http://127.0.0.1:50325";
-      const apiKey = process.env.ADSPOWER_API_KEY || "72b3bff4dfd7dafca46046dd4c5c1992008379d6ce494bed";
+      const apiKey = process.env.ADSPOWER_API_KEY || "";
       const client = new AdsPowerClient({ baseUrl: host, apiKey });
       const userProxyConfig = opts.proxyUrl ? parseProxyToAdsPowerUserConfig(opts.proxyUrl) : undefined;
       const openRes = await client.openProfile(opts.adspowerProfileId, userProxyConfig);
@@ -701,7 +701,7 @@ export async function loginViaSessionKey(opts: {
 
     if (opts.adspowerProfileId) {
       const host = process.env.ADSPOWER_HOST || "http://127.0.0.1:50325";
-      const apiKey = process.env.ADSPOWER_API_KEY || "72b3bff4dfd7dafca46046dd4c5c1992008379d6ce494bed";
+      const apiKey = process.env.ADSPOWER_API_KEY || "";
       const client = new AdsPowerClient({ baseUrl: host, apiKey });
       const userProxyConfig = opts.proxyUrl ? parseProxyToAdsPowerUserConfig(opts.proxyUrl) : undefined;
       console.log(`[sk-login] Connecting to AdsPower Profile: ${opts.adspowerProfileId} with proxyUrl: ${opts.proxyUrl || "profile default"}`);
@@ -814,7 +814,7 @@ export async function triggerMagicLinkViaBrowser(opts: PlaywrightOAuthOpts): Pro
 
     if (opts.adspowerProfileId) {
       const host = process.env.ADSPOWER_HOST || "http://127.0.0.1:50325";
-      const apiKey = process.env.ADSPOWER_API_KEY || "72b3bff4dfd7dafca46046dd4c5c1992008379d6ce494bed";
+      const apiKey = process.env.ADSPOWER_API_KEY || "";
       const client = new AdsPowerClient({ baseUrl: host, apiKey });
 
       const userProxyConfig = opts.proxyUrl ? parseProxyToAdsPowerUserConfig(opts.proxyUrl) : undefined;

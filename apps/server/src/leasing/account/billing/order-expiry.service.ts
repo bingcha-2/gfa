@@ -1,3 +1,4 @@
+import { LeasingCron } from "../../../shared/leasing-background";
 /**
  * order-expiry.service.ts — cron job that marks PENDING PlanOrders as EXPIRED
  * when their expiresAt has passed.
@@ -10,7 +11,7 @@
  * flag — if a previous run is still in progress it is skipped.
  */
 import { Injectable, Logger } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
+import { CronExpression } from "@nestjs/schedule";
 
 import { PrismaService } from "../../../shared/prisma/prisma.service";
 import { BillingService } from "./billing.service";
@@ -25,7 +26,7 @@ export class OrderExpiryService {
     private readonly billing: BillingService,
   ) {}
 
-  @Cron(CronExpression.EVERY_5_MINUTES)
+  @LeasingCron(CronExpression.EVERY_5_MINUTES)
   async expirePendingOrders(): Promise<void> {
     if (this.running) {
       this.logger.debug("[order-expiry] skipping: previous run still in progress");

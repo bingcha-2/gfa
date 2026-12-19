@@ -1,5 +1,6 @@
+import { LeasingCron } from "../../../shared/leasing-background";
 import { Injectable, Logger } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
+import { CronExpression } from "@nestjs/schedule";
 
 import { ConversationService } from "./conversation.service";
 
@@ -15,7 +16,7 @@ export class ConversationSweeperService {
 
   constructor(private readonly conversations: ConversationService) {}
 
-  @Cron(CronExpression.EVERY_2_HOURS)
+  @LeasingCron(CronExpression.EVERY_2_HOURS)
   async sweep(): Promise<void> {
     try {
       const closed = await this.conversations.closeIdleConversations();

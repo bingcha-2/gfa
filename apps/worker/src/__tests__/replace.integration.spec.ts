@@ -22,6 +22,7 @@ import { MockWorkerBrowser } from "./mock-browser";
 import { MockBrowserPool } from "./mock-browser-pool";
 
 // Mock the browser-context module
+const proof = vi.hoisted(()=>({visible:false}));
 vi.mock("../browser-context", () => {
   class InlineMockWorkerBrowser {
     async connect() { return createFakePage(); }
@@ -58,7 +59,11 @@ vi.mock("../browser-context", () => {
         if (source.includes("document.body?.innerText ??")) {
           return "Your family invitation was sent successfully. ".repeat(4);
         }
-        if (source.includes("lowerTarget")) return null;
+        if (source.includes("lowerTarget")) return proof.visible?"789":null;
+        if (proof.visible && source.includes("cardDescendants")) return [{href:"/family/member/i/789",displayName:"New",leafTexts:["New"]}];
+        if (proof.visible && source.includes("leafEls")) return ["new-buyer@example.com"];
+        if (source.includes("data-member-role")) return "member";
+        if (source.includes("cancelKw")) return true;
         if (source.includes("memberCount")) return 0;
         return [];
       },
@@ -94,7 +99,8 @@ describe("Replace Processor Integration", () => {
     await disconnectDb();
   });
 
-  it("should update Task to REPLACED_AND_INVITE_SENT and Order to INVITE_SENT", async () => {
+  it.each([true,false])("reports a replacement only with roster proof (%s)", async (visible) => {
+    proof.visible=visible;
     const account = await createTestAccount({
       adspowerProfileId: "profile-replace-001",
       loginPassword: "test-password-123",
@@ -154,12 +160,12 @@ describe("Replace Processor Integration", () => {
 
     // Assert: Task status
     const updatedTask = await db.task.findUnique({ where: { id: task.id } });
-    expect(updatedTask!.status).toBe("REPLACED_AND_INVITE_SENT");
+    expect(updatedTask!.status).toBe(visible?"REPLACED_AND_INVITE_SENT":"MANUAL_REVIEW");
     expect(updatedTask!.workerId).toBe(workerId);
 
     // Assert: Order status
     const updatedOrder = await db.order.findUnique({ where: { id: order.id } });
-    expect(updatedOrder!.status).toBe("INVITE_SENT");
+    expect(updatedOrder!.status).toBe(visible?"INVITE_SENT":"TASK_QUEUED");
 
     // Assert: Old member marked as REMOVED in DB
     const members = await db.familyMember.findMany({

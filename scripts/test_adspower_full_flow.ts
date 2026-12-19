@@ -6,8 +6,7 @@ import * as fs from "fs";
 // Load environment variables from .env
 dotenv.config({ path: path.join(__dirname, "../.env") });
 
-// Force the new AdsPower API Key to run tests
-process.env.ADSPOWER_API_KEY = "72b3bff4dfd7dafca46046dd4c5c1992008379d6ce494bed";
+if (!process.env.ADSPOWER_API_KEY) throw Error("ADSPOWER_API_KEY is required");
 
 import { triggerMagicLinkViaBrowser } from "../apps/server/src/leasing/rosetta/lib/playwright-oauth";
 import { fetchAnthropicMagicLinkViaWeb } from "../apps/server/src/leasing/rosetta/lib/mailcom-web-magic-link";

@@ -47,6 +47,10 @@ class UpdateMemberDatesDto {
 }
 
 class ReplaceMemberDto {
+  @IsOptional()
+  @IsString()
+  childId?: string;
+
   @IsEmail()
   targetMemberEmail!: string;
 
@@ -75,8 +79,13 @@ export class FamilyGroupController {
   findAll(
     @Query("accountId") accountId?: string,
     @Query("memberEmail") memberEmail?: string,
+    @Query("includeArchived") includeArchived?: string,
   ) {
-    return this.familyGroupService.findAll({ accountId, memberEmail });
+    return this.familyGroupService.findAll({
+      accountId,
+      memberEmail,
+      includeArchived: includeArchived === "true",
+    });
   }
 
   /**
@@ -107,27 +116,6 @@ export class FamilyGroupController {
         notFound: result.notFound.length,
         alreadyRemoved: result.alreadyRemoved.length,
         failed: result.failed.length
-      }
-    });
-
-    return result;
-  }
-
-  @Post("cross-invite")
-  @Roles("ADMIN", "OPERATIONS")
-  async crossBulkInvite(@Body() dto: CrossBulkInviteDto, @Request() req: any) {
-    const result = await this.familyGroupService.crossBulkInvite(dto.emails, dto.validDays);
-
-    await this.auditLog.log({
-      operatorId: req.user.id,
-      action: "CROSS_BULK_INVITE",
-      targetType: "FamilyGroup",
-      targetId: "*",
-      detail: {
-        totalQueued: result.allocated.reduce((s, a) => s + a.queued.length, 0),
-        groups: result.allocated.length,
-        unplaceable: result.unplaceable.length,
-        alreadyActive: result.alreadyActive.length
       }
     });
 
@@ -308,7 +296,8 @@ export class FamilyGroupController {
     const result = await this.familyGroupService.replaceMember(
       id,
       dto.targetMemberEmail,
-      dto.newUserEmail
+      dto.newUserEmail,
+      dto.childId
     );
 
     await this.auditLog.log({
@@ -325,40 +314,16 @@ export class FamilyGroupController {
     return result;
   }
 
-  @Post(":id/migrate-member")
-  @Roles("ADMIN", "OPERATIONS")
-  async migrateMember(
-    @Param("id") id: string,
-    @Body() dto: MigrateMemberDto,
-    @Request() req: any
-  ) {
-    const result = await this.familyGroupService.migrateMember(
-      id,
-      dto.memberEmail,
-      dto.validDays
-    );
-
-    await this.auditLog.log({
-      operatorId: req.user.id,
-      action: "MIGRATE_MEMBER",
-      targetType: "FamilyGroup",
-      targetId: id,
-      detail: {
-        memberEmail: dto.memberEmail,
-        removedFromGroup: result.removedFromGroupName,
-        targetGroup: result.inviteResult?.targetGroupName ?? null,
-        taskId: result.inviteResult?.taskId ?? null,
-        error: result.error ?? null,
-      }
-    });
-
-    return result;
-  }
-
   @Post(":id/sync")
   @Roles("ADMIN", "OPERATIONS")
-  async sync(@Param("id") id: string, @Request() req: any) {
-    const result = await this.familyGroupService.triggerSync(id);
+  async sync(
+    @Param("id") id: string,
+    @Request() req: any,
+    @Body() body?: { disableSmsUnlock?: boolean },
+  ) {
+    const result = await this.familyGroupService.triggerSync(id, {
+      disableSmsUnlock: body?.disableSmsUnlock,
+    });
 
     await this.auditLog.log({
       operatorId: req.user.id,
@@ -414,22 +379,6 @@ export class FamilyGroupController {
         rejected: result.rejected.length,
         reason: result.reason
       }
-    });
-
-    return result;
-  }
-
-  @Post(":id/toggle-auto-assign")
-  @Roles("ADMIN", "OPERATIONS")
-  async toggleAutoAssign(@Param("id") id: string, @Request() req: any) {
-    const result = await this.familyGroupService.toggleAutoAssign(id);
-
-    await this.auditLog.log({
-      operatorId: req.user.id,
-      action: "TOGGLE_AUTO_ASSIGN",
-      targetType: "FamilyGroup",
-      targetId: id,
-      detail: { newStatus: result.status }
     });
 
     return result;

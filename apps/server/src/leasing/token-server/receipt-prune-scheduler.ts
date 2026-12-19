@@ -1,3 +1,4 @@
+import { leasingBackgroundEnabled } from "../../shared/leasing-background";
 import { msUntilNextBeijingHour } from "./beijing-daily-schedule";
 
 const DEFAULT_RUN_AT_HOUR = 3;
@@ -102,6 +103,7 @@ export class ReceiptPruneScheduler {
   }
 
   private ensureTimer(): void {
+    if (!leasingBackgroundEnabled) return;
     if (this.timer) return;
     const runAtHour = Math.min(23, Math.max(0, Math.trunc(this.options.runAtHour ?? DEFAULT_RUN_AT_HOUR)));
     const delayMs = msUntilNextBeijingHour(this.now(), runAtHour);

@@ -1,3 +1,4 @@
+import { bindSql } from "@gfa/shared";
 export const TASK_LOG_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const TASK_RETENTION_MS = 15 * 24 * 60 * 60 * 1000;
 
@@ -23,15 +24,15 @@ export async function pruneTaskLogsBatch(
   batchSize: number,
 ): Promise<number> {
   return Number(await prisma.$executeRawUnsafe(
-    `DELETE FROM TaskLog WHERE rowid IN (
-       SELECT tl.rowid
-       FROM TaskLog tl
-       JOIN Task t ON t.id = tl.taskId
-       WHERE t.status IN (${STATUS_PLACEHOLDERS})
-         AND COALESCE(t.finishedAt, t.updatedAt) < ?
-       ORDER BY tl.createdAt
+    bindSql(`DELETE FROM "TaskLog" WHERE id IN (
+       SELECT tl.id
+       FROM "TaskLog" tl
+       JOIN "Task" t ON t.id = tl."taskId"
+       WHERE CAST(t.status AS TEXT) IN (${STATUS_PLACEHOLDERS})
+         AND COALESCE(t."finishedAt", t."updatedAt") < ?
+       ORDER BY tl."createdAt"
        LIMIT ?
-     )`,
+     )`),
     ...TASK_CLEANUP_STATUSES,
     cutoff,
     batchSize,
@@ -44,14 +45,14 @@ export async function pruneTasksBatch(
   batchSize: number,
 ): Promise<number> {
   return Number(await prisma.$executeRawUnsafe(
-    `DELETE FROM Task WHERE rowid IN (
-       SELECT rowid
-       FROM Task
-       WHERE status IN (${STATUS_PLACEHOLDERS})
-         AND COALESCE(finishedAt, updatedAt) < ?
-       ORDER BY COALESCE(finishedAt, updatedAt)
+    bindSql(`DELETE FROM "Task" WHERE id IN (
+       SELECT id
+       FROM "Task"
+       WHERE CAST(status AS TEXT) IN (${STATUS_PLACEHOLDERS})
+         AND COALESCE("finishedAt", "updatedAt") < ?
+       ORDER BY COALESCE("finishedAt", "updatedAt")
        LIMIT ?
-     )`,
+     )`),
     ...TASK_CLEANUP_STATUSES,
     cutoff,
     batchSize,
@@ -67,19 +68,19 @@ export async function countTaskRetentionCandidates(
   const values = [...TASK_CLEANUP_STATUSES];
   const [logRows, taskRows] = await Promise.all([
     prisma.$queryRawUnsafe<Array<{ count: bigint | number }>>(
-      `SELECT COUNT(*) AS count
-       FROM TaskLog tl
-       JOIN Task t ON t.id = tl.taskId
-       WHERE t.status IN (${STATUS_PLACEHOLDERS})
-         AND COALESCE(t.finishedAt, t.updatedAt) < ?`,
+      bindSql(`SELECT COUNT(*) AS count
+       FROM "TaskLog" tl
+       JOIN "Task" t ON t.id = tl."taskId"
+       WHERE CAST(t.status AS TEXT) IN (${STATUS_PLACEHOLDERS})
+         AND COALESCE(t."finishedAt", t."updatedAt") < ?`),
       ...values,
       logCutoff,
     ),
     prisma.$queryRawUnsafe<Array<{ count: bigint | number }>>(
-      `SELECT COUNT(*) AS count
-       FROM Task
-       WHERE status IN (${STATUS_PLACEHOLDERS})
-         AND COALESCE(finishedAt, updatedAt) < ?`,
+      bindSql(`SELECT COUNT(*) AS count
+       FROM "Task"
+       WHERE CAST(status AS TEXT) IN (${STATUS_PLACEHOLDERS})
+         AND COALESCE("finishedAt", "updatedAt") < ?`),
       ...values,
       taskCutoff,
     ),

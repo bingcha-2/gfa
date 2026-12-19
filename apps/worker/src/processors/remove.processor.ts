@@ -1,3 +1,6 @@
+import { loginMother } from "../mother-login";
+import { memberDetailAddress } from "../family-page-data";
+import {randomUUID} from "node:crypto";
 /**
  * Remove member processor.
  *
@@ -14,7 +17,7 @@
  */
 
 import { Job, UnrecoverableError } from "bullmq";
-import { PrismaClient, MemberStatus } from "@prisma/client";
+import { PrismaClient } from "@prisma/client";
 import type { RemoveMemberPayload } from "@gfa/shared";
 
 import { AdsPowerClient } from "../adspower-client";
@@ -27,9 +30,29 @@ import { generateTOTP, totpSecondsRemaining, currentTotpWindow, lastUsedTotpWind
 import { checkTransferBatchProgress } from "../check-transfer-progress";
 import { Queue } from "bullmq";
 import { postTaskSync } from "../post-task-sync";
-import { recalcGroupCountsFromDB } from "./sync.processor";
+import { sameAccount } from "../empty-family";
 
 const GOOGLE_FAMILY_URL = "https://myaccount.google.com/family/details?hl=en";
+
+type RemovalCredentials = {
+  password?: string;
+  totpSecret?: string;
+  googleMemberId?: string;
+  displayName?: string;
+};
+
+class RemovalReview extends Error {
+  constructor(readonly code: "REMOVE_AUTH_REJECTED" | "REMOVE_UNCONFIRMED", message: string) {
+    super(message);
+  }
+}
+
+function checkRemovalPage(url: string) {
+  const { origin, pathname } = new URL(url);
+  if (origin === "https://accounts.google.com" && /^\/(?:v\d+\/)?signin\/rejected\/?$/.test(pathname)) {
+    throw new RemovalReview("REMOVE_AUTH_REJECTED", "Google 拒绝了移除操作的重新认证，已停止重试，请手动核对家庭组名单");
+  }
+}
 
 export interface RemoveProcessorDeps {
   prisma: PrismaClient;
@@ -62,29 +85,18 @@ export async function processRemove(
 
   let profileId: string | null = null;
   let stopHeartbeat: (() => void) | null = null;
-  let originalMemberStatus: MemberStatus = 
-    (job.data as any).originalMemberStatus as MemberStatus || MemberStatus.ACTIVE; // from API payload for rollback
   const lockedAccountId = account.id;
 
   try {
     // Look up member DB record before acquiring browser resource
     const memberRecord = await prisma.familyMember.findFirst({
       where: { familyGroupId, email: memberEmail },
-      select: { googleMemberId: true, displayName: true, status: true },
+      select: { id:true, googleMemberId: true, displayName: true, status: true },
     });
-    // Use actual DB status for rollback (not the API-sent one which may already be stale).
-    // The API side may have already changed it to PENDING before queuing this task.
-    if (memberRecord?.status) {
-      originalMemberStatus = memberRecord.status;
-    }
-
-    // Skip if member is already removed (duplicate task or retry after another task succeeded)
-    if (memberRecord?.status === "REMOVED") {
-      await logger.log("INFO", `成员 ${memberEmail} 在数据库中已是 REMOVED 状态，跳过移除`);
-      await logger.updateStatus("SUCCESS", {
-        code: "ALREADY_REMOVED",
-        message: `成员 ${memberEmail} 已被移除`,
-      });
+    if (memberRecord?.status === "REMOVED" || !memberRecord ||
+        ((job.data as any).memberId && (job.data as any).memberId!==memberRecord.id) ||
+        ((job.data as any).originalMemberStatus && memberRecord.status !== (job.data as any).originalMemberStatus)) {
+      await logger.updateStatus("MANUAL_REVIEW", {code:"ROSTER_CHANGED",message:"本地成员关系已变化，请同步核对"});
       return;
     }
 
@@ -99,19 +111,20 @@ export async function processRemove(
     }
 
     // Acquire profile + open AdsPower browser (retries other profiles on failure)
-    const acquired = await pool.acquireAndOpen(workerId, account.id, adspower);
+    const acquired = await pool.acquireAndOpen(workerId, account.id, adspower, {motherEmail: account.loginEmail});
     profileId = acquired.profileId;
     stopHeartbeat = pool.startHeartbeat(profileId, account.id, workerId);
     await logger.log("INFO", `Removing member ${memberEmail}`, {
-      profileId, familyGroupId,
+      profileId,
+      retained: Boolean(acquired.retained),
+      familyGroupId,
       gaiaId: memberRecord?.googleMemberId ?? "unknown",
     });
     await logger.updateStatus("RUNNING");
 
-    const page = await browser.connect(acquired.debugUrl);
+    const page = await browser.connect(acquired.debugUrl, acquired.retained);
 
-    // Gmail auto-login (required every time — browser clears cache on start)
-    const loginResult = await gmailLogin(page, account, logger);
+    const loginResult = await (acquired.retained ? loginMother : gmailLogin)(page, account, logger);
     if (!loginResult.success) {
       await handleLoginResult(loginResult, { job, pool, prisma, logger, accountId: account.id });
     }
@@ -119,68 +132,104 @@ export async function processRemove(
     await pool.setLastAccount(profileId!, account.id);
 
 
-    await browser.navigateTo(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
+    // Reuse this authenticated session only for pending members in the same
+    // explicit batch. Each retains a separate task and a BullMQ fallback job.
+    const current = await prisma.task.findUniqueOrThrow({where:{id:taskId}, select:{status:true,batchId:true}});
+    if (!["RUNNING","PENDING","FAILED_RETRYABLE"].includes(current.status)) return;
+    const removeAndSync = async (memberEmail:string, memberRecord:{googleMemberId:string|null;displayName:string|null}, logger:TaskLogger, expected?:string) => {
+      await page.goto(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
 
-    // Query other members' GAIA IDs for cross-validation safety check
-    const otherMembers = await prisma.familyMember.findMany({
-      where: {
-        familyGroupId,
-        email: { not: memberEmail },
-        googleMemberId: { not: null },
-        status: { not: "REMOVED" },
-      },
-      select: { googleMemberId: true },
-    });
-    const otherGaiaIds = new Set(otherMembers.map((m) => m.googleMemberId!).filter(Boolean));
-    await logger.log("INFO", `Cross-validation set: ${otherGaiaIds.size} other member GAIA IDs loaded`);
-
-    // Execute remove on page using gaiaId (S0) when available, falling back to S1/S2/S3
-    const removeResult = await removeMemberOnPage(page, memberEmail, logger, {
-      password: account.loginPassword ?? undefined,
-      totpSecret: account.totpSecret ?? undefined,
-      googleMemberId: memberRecord?.googleMemberId ?? undefined,
-      displayName: memberRecord?.displayName ?? undefined,
-    }, otherGaiaIds);
-
-    // Idempotent success: member was already removed (e.g. previous attempt succeeded
-    // but was reported as failed due to confirm button timeout)
-    if (removeResult === "ALREADY_REMOVED") {
-      await logger.log("INFO", `Member ${memberEmail} already removed from Google page (idempotent success)`);
-      // Still run post-sync to reconcile DB state
-    }
-
-    // ── Post-removal sync ──
-    // Reuse the shared postTaskSync which handles: dedup, reconcile, slot
-    // calculation — all in one consistent path.
-    const syncOk = await postTaskSync(page, prisma, familyGroupId, account.loginEmail ?? "", logger);
-
-    if (!syncOk) {
-      // postTaskSync failed silently — recalculate from DB records for accuracy
-      await logger.log("WARN", "Post-removal sync failed, recalculating counts from DB");
-      await prisma.familyMember.updateMany({
-        where: { familyGroupId, email: memberEmail },
-        data: { status: "REMOVED", removedAt: new Date() },
+      checkRemovalPage(page.url());
+      // Query other members' GAIA IDs for cross-validation safety check
+      const otherMembers = await prisma.familyMember.findMany({
+        where: {
+          familyGroupId,
+          email: { not: memberEmail },
+          googleMemberId: { not: null },
+          status: { not: "REMOVED" },
+        },
+        select: { googleMemberId: true },
       });
-      await recalcGroupCountsFromDB(prisma, familyGroupId, logger);
-    } else {
-      // Verify the removed member was marked in DB (postTaskSync's reconcile
-      // should have done this, but ensure it as a safety net)
-      const memberAfterSync = await prisma.familyMember.findFirst({
-        where: { familyGroupId, email: memberEmail },
-        select: { status: true },
+      const otherGaiaIds = new Set(otherMembers.map((m) => m.googleMemberId!).filter(Boolean));
+      await logger.log("INFO", `Cross-validation set: ${otherGaiaIds.size} other member GAIA IDs loaded`);
+
+      await sameAccount(page, account.loginEmail);
+      await logger.checkCancelled();
+      // Execute remove on page using gaiaId (S0) when available, falling back to S1/S2/S3
+      const removeResult = await removeMemberOnPage(page, memberEmail, logger, {
+        password: account.loginPassword ?? undefined,
+        totpSecret: account.totpSecret ?? undefined,
+        googleMemberId: memberRecord?.googleMemberId ?? undefined,
+        displayName: memberRecord?.displayName ?? undefined,
+      }, otherGaiaIds, expected);
+
+      // Idempotent success: member was already removed (e.g. previous attempt succeeded
+      // but was reported as failed due to confirm button timeout)
+      if (removeResult === "ALREADY_REMOVED") {
+        await logger.log("INFO", `Member ${memberEmail} already removed from Google page (idempotent success)`);
+        // Still run post-sync to reconcile DB state
+      }
+
+      // ── Post-removal sync ──
+      // Reuse the shared postTaskSync which handles: dedup, reconcile, slot
+      // calculation — all in one consistent path.
+      const syncOk = await postTaskSync(page, prisma, familyGroupId, account.loginEmail ?? "", logger);
+
+      const verified = syncOk && await prisma.familyMember.findUnique({
+        where: {familyGroupId_email:{familyGroupId,email:memberEmail}}, select:{status:true},
       });
-      if (memberAfterSync && memberAfterSync.status !== "REMOVED") {
-        await logger.log("WARN", `Post-sync: member ${memberEmail} still ${memberAfterSync.status}, forcing REMOVED`);
-        await prisma.familyMember.updateMany({
-          where: { familyGroupId, email: memberEmail },
-          data: { status: "REMOVED", removedAt: new Date() },
-        });
+      if (!verified || verified.status !== "REMOVED") {
+        throw new RemovalReview("REMOVE_UNCONFIRMED", "未能确认成员已离组，请同步名单后核对");
+      }
+      await prisma.agentAccount.updateMany({
+        where:{loginEmail:memberEmail, familyGroupId},
+        data:{familyGroupId:null, motherGroupId:null, motherAccountId:null},
+      });
+      await logger.updateStatus("SUCCESS");
+      await logger.log("INFO", `Member ${memberEmail} removed successfully`);
+
+      return true;
+    };
+    // Handle the current task and any siblings sharing this session identically.
+    const removeOne = async (...args: Parameters<typeof removeAndSync>) => {
+      const [, , taskLogger] = args;
+      try {
+        return await removeAndSync(...args);
+      } catch (error) {
+        if (error instanceof UnrecoverableError) throw error;
+        await taskLogger.checkCancelled();
+        if (!(error instanceof RemovalReview)) throw error;
+        await taskLogger.updateStatus("MANUAL_REVIEW", { code: error.code, message: error.message });
+        await taskLogger.log("WARN", error.message);
+        return false;
+      }
+    };
+    if (!await removeOne(memberEmail,memberRecord,logger,(job.data as any).originalMemberStatus)) return;
+    if(current.batchId){
+      const pending=await prisma.task.findMany({where:{batchId:current.batchId,accountId:account.id,familyGroupId,
+        type:"REMOVE_MEMBER",status:"PENDING",attempt:0},orderBy:{createdAt:"asc"},take:5});
+      for (const next of pending) {
+        const siblingLease=randomUUID(); const claim=await prisma.task.updateMany({where:{id:next.id,status:"PENDING",attempt:0,cancelRequested:false,batch:{paused:false}},
+          data:{leaseId:siblingLease,leaseUntil:new Date(Date.now()+900000),workerId:"batch:"+workerId,status:"RUNNING",startedAt:new Date(),attempt:1}});
+        if(!claim.count)continue;
+        const childLogger=new TaskLogger(prisma,next.id,workerId,siblingLease);
+        try {
+          const target=JSON.parse(next.payload);
+          const record=await prisma.familyMember.findUnique({where:{familyGroupId_email:{familyGroupId,email:target.memberEmail}}});
+          if(!record || record.id!==target.memberId || record.status!==target.originalMemberStatus){
+            await childLogger.updateStatus("MANUAL_REVIEW",{code:"ROSTER_CHANGED",message:"名单已变化"});
+            continue;
+          }
+          await childLogger.log("INFO","沿用同一母号的登录会话");
+          if(!await removeOne(record.email,record,childLogger,target.originalMemberStatus)) break;
+        } catch(error) {
+          // Never repeat an uncertain remote click automatically.
+          await prisma.task.updateMany({where:{id:next.id,status:"RUNNING",leaseId:siblingLease,leaseUntil:{gt:new Date()}},data:{status:"MANUAL_REVIEW",
+            operationKey:null,finishedAt:new Date(),lastErrorCode:"REMOVE_UNCONFIRMED",lastErrorMessage:"请先同步名单核实结果"}});
+          break;
+        }
       }
     }
-
-
-    await logger.updateStatus("SUCCESS");
-    await logger.log("INFO", `Member ${memberEmail} removed successfully`);
 
     // Transfer batch callback: check if all remove tasks are done
     await checkTransferBatchProgress(prisma, taskId, deps.inviteQueue).catch((err) =>
@@ -223,19 +272,6 @@ export async function processRemove(
 
     const errMsg = error instanceof Error ? error.message : String(error);
 
-    try {
-    } catch {
-      // noop
-    }
-
-    // Rollback member status: restore to whatever it was BEFORE the removal attempt
-    if (originalMemberStatus !== "REMOVED") {
-      await prisma.familyMember.updateMany({
-        where: { familyGroupId, email: memberEmail },
-        data: { status: originalMemberStatus },
-      }).catch(() => {});
-    }
-
     await logger.updateStatus("FAILED_RETRYABLE", {
       code: profileId ? "REMOVE_ERROR" : "PROFILE_ACQUIRE_FAILED",
       message: errMsg,
@@ -257,7 +293,7 @@ export async function processRemove(
       if (transferTask?.transferBatchId) {
         await prisma.task.update({
           where: { id: taskId },
-          data: { status: "FAILED_FINAL" },
+          data: { status: "FAILED_FINAL", operationKey:null },
         }).catch(() => {});
         await checkTransferBatchProgress(prisma, taskId, deps.inviteQueue).catch(() => {});
       }
@@ -268,7 +304,7 @@ export async function processRemove(
     stopHeartbeat?.();
     await browser.disconnect().catch(() => {});
     if (profileId) {
-      await adspower.closeProfile(profileId).catch(() => {});
+      await pool.closeOwned(profileId,workerId,adspower).catch(() => {});
       await pool.release(profileId, workerId).catch(() => {});
     }
     await pool.releaseAccount(lockedAccountId, workerId).catch(() => {});
@@ -290,8 +326,9 @@ export async function removeMemberOnPage(
   page: import("playwright").Page,
   email: string,
   logger: TaskLogger,
-  credentials?: { password?: string; totpSecret?: string; googleMemberId?: string; displayName?: string },
-  otherMemberGaiaIds?: Set<string>
+  credentials?: RemovalCredentials,
+  otherMemberGaiaIds?: Set<string>,
+  expected?: string
 ): Promise<"REMOVED" | "ALREADY_REMOVED"> {
   await page.waitForLoadState("domcontentloaded", { timeout: 60000 });
 
@@ -312,6 +349,7 @@ export async function removeMemberOnPage(
       await page.goto(directUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
       await page.waitForLoadState("domcontentloaded", { timeout: 60000 });
 
+      checkRemovalPage(page.url());
       hasAction = await page.locator(
         'button:has-text("移除"), button:has-text("取消邀請"), button:has-text("取消"), button:has-text("Cancel"), button:has-text("Remove"), ' +
         'button:has-text("구성원 삭제"), button:has-text("초대 취소"), ' +
@@ -336,7 +374,8 @@ export async function removeMemberOnPage(
           .filter((t) => /^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/.test(t));
       });
       await logger.log("INFO", `S0: Leaf emails on detail page: [${leafEmails.join(", ")}]`);
-      const emailMatch = leafEmails.some((e) => e.toLowerCase() === email.toLowerCase());
+      const emailMatch = leafEmails.some((e) => e.toLowerCase() === email.toLowerCase()) ||
+        await memberDetailAddress(page) === email.toLowerCase();
 
       if (emailMatch) {
         await logger.log("INFO", `S0 verified: leaf email matches ${email}`);
@@ -390,7 +429,7 @@ export async function removeMemberOnPage(
     await logger.log("INFO", `After manager-page fallback, now on: ${page.url()}`);
   }
 
-  const memberDetailUrl = page.url();
+  checkRemovalPage(page.url());
 
   // Wait for Angular to render the action button (lazy-loaded)
   const actionButton = page.locator([
@@ -443,7 +482,45 @@ export async function removeMemberOnPage(
     throw new Error(`Cannot find remove/cancel button for member ${email}`);
   }
 
-  await actionButton.first().click();
+  // Each lookup strategy only locates a candidate. Require fresh, unambiguous
+  // evidence on the actual action page, even for a previously stored GAIA id.
+  const detail=new URL(page.url());
+  const visible=page.locator('main:visible,[role="main"]:visible');
+  const ids=await visible.count()===1 ? new Set((await visible.innerText()).toLowerCase().match(/[\w.+-]+@[\w.-]+/g)??[]) : new Set<string>();
+  const structured = await memberDetailAddress(page);
+  if (structured) ids.add(structured);
+  if(detail.origin!=="https://myaccount.google.com" || !detail.pathname.includes("/family/member/") ||
+    ids.size!==1 || !ids.has(email.trim().toLowerCase()) || await actionButton.count()!==1){
+    throw new UnrecoverableError("无法在成员详情页唯一确认目标邮箱和操作，已停止移除");
+  }
+  if (expected) {
+    const label = (await actionButton.first().innerText()).trim();
+    const cancel = /cancel|revoke|取消|撤销|撤銷|취소|キャンセル|Hủy|Thu hồi/i.test(label);
+    const remove = /remove|移除|删除|刪除|삭제|削除|Xóa/i.test(label);
+    if (expected==="PENDING" ? !cancel : !remove || cancel) {
+      throw new UnrecoverableError("Google 页面操作与预览不一致，已停止移除");
+    }
+  }
+  await logger.checkCancelled();
+  // Once the click starts, a timeout cannot prove that Google did nothing.
+  try {
+    await actionButton.first().click();
+    checkRemovalPage(page.url());
+    return await confirmRemoval(page, email, logger, detail.pathname, credentials);
+  } catch (error) {
+    if (error instanceof UnrecoverableError || error instanceof RemovalReview) throw error;
+    checkRemovalPage(page.url());
+    throw new RemovalReview("REMOVE_UNCONFIRMED", "移除操作已发起，结果未确认，请先同步家庭组名单");
+  }
+}
+
+async function confirmRemoval(
+  page: import("playwright").Page,
+  email: string,
+  logger: TaskLogger,
+  memberPath: string,
+  credentials?: RemovalCredentials,
+): Promise<"REMOVED"> {
   await logger.log("INFO", `Clicked remove/cancel for ${email}`);
 
   await page.waitForTimeout(3000);
@@ -484,8 +561,26 @@ export async function removeMemberOnPage(
     'a:has-text("Xóa")', 'a:has-text("Có")', 'a:has-text("Xác nhận")',
   ].join(", ");
 
-  for (let step = 0; step < 10; step++) {
-    const stepUrl = page.url();
+  // Slow redirects must not consume the confirmation budget or replay submissions.
+  const deadline = Date.now() + 180_000;
+  const path = () => new URL(page.url()).pathname;
+  const waitForTransition = async (from: string, seconds: number) => {
+    for (let i = 0; i < seconds && Date.now() < deadline; i++) {
+      await logger.checkCancelled();
+      checkRemovalPage(page.url());
+      if (path() !== from) return true;
+      await page.waitForTimeout(1000);
+    }
+    return path() !== from;
+  };
+  let passwordSent = false;
+  let totpSent = false;
+  let memberConfirmed = false;
+  let returnedFromAuth = false;
+  for (let step = 0; Date.now() < deadline && step < 60; step++) {
+    await logger.checkCancelled();
+    const stepUrl = new URL(page.url()).origin + path();
+    checkRemovalPage(stepUrl);
     await logger.log("DEBUG", `[remove] Step ${step + 1}, URL: ${stepUrl}`);
 
     // ── Check if we've navigated away → removal complete ──
@@ -508,6 +603,7 @@ export async function removeMemberOnPage(
       stepUrl.includes("signin/challenge");
 
     if (isReAuth) {
+      returnedFromAuth = true;
       await logger.log("INFO", `[remove] Re-auth at step ${step + 1}: ${stepUrl}`);
 
       // Challenge selection → pick TOTP (check FIRST, before any input detection)
@@ -529,22 +625,8 @@ export async function removeMemberOnPage(
           throw new Error(`Google requires TOTP to remove member ${email}, but no totpSecret configured`);
         }
 
-        // Ensure we use a different TOTP code than the one submitted during login.
-        // Google rejects same-code reuse within a session, even if still valid.
-        const curWindow = currentTotpWindow();
-        if (curWindow <= lastUsedTotpWindow()) {
-          const remaining = totpSecondsRemaining();
-          await logger.log("INFO", `[remove] Waiting ${remaining + 1}s to avoid TOTP code reuse (same window as login)`);
-          await page.waitForTimeout((remaining + 1) * 1000);
-        } else {
-          const remaining = totpSecondsRemaining();
-          if (remaining < 8) {
-            await logger.log("INFO", `[remove] Waiting ${remaining + 1}s for fresh TOTP code`);
-            await page.waitForTimeout((remaining + 1) * 1000);
-          }
-        }
-        const totpCode = generateTOTP(credentials.totpSecret);
-
+        const challenge = new URL(stepUrl).pathname;
+        if (totpSent) throw new RemovalReview("REMOVE_UNCONFIRMED", "Google 再次要求动态验证，请人工核对");
         let totpInput = page.locator(
           'input[type="tel"], input[name="totpPin"], input[id="totpPin"], input[autocomplete="one-time-code"]'
         );
@@ -563,83 +645,23 @@ export async function removeMemberOnPage(
             'input[type="tel"], input[name="totpPin"], input[id="totpPin"], input[autocomplete="one-time-code"]'
           );
         }
-        if ((await totpInput.count()) === 0) {
-          throw new Error("Cannot find TOTP input field on 2FA challenge page");
+        if (path() !== challenge) continue;
+        if (currentTotpWindow() <= lastUsedTotpWindow() || totpSecondsRemaining() < 8) {
+          if (await waitForTransition(challenge, totpSecondsRemaining() + 1)) continue;
         }
-
-        await totpInput.first().fill(totpCode);
+        await logger.checkCancelled();
+        if (path() !== challenge) continue;
+        if (!await totpInput.first().isVisible()) {
+          throw new RemovalReview("REMOVE_UNCONFIRMED", "动态验证输入框不可用，请核对验证页面");
+        }
+        await totpInput.first().fill(generateTOTP(credentials.totpSecret));
         await totpInput.first().press("Enter");
-        await logger.log("INFO", `[remove] TOTP submitted (${totpCode.slice(0, 2)}****)`);
         markTotpUsed();
-
-        // Poll for URL change instead of fixed wait.
-        // Google's TOTP verification + redirect takes 8-12s (observed in gmail-login logs).
-        // Check every 1s for up to 15s before concluding the code was rejected.
-        const TOTP_POLL_INTERVAL_MS = 1000;
-        const TOTP_POLL_MAX_MS = 15000;
-        let totpPassed = false;
-
-        for (let elapsed = 0; elapsed < TOTP_POLL_MAX_MS; elapsed += TOTP_POLL_INTERVAL_MS) {
-          await page.waitForTimeout(TOTP_POLL_INTERVAL_MS);
-          const pollUrl = page.url();
-          const stillOnChallenge = pollUrl.includes("challenge/totp") ||
-            pollUrl.includes("challenge/az") ||
-            (pollUrl.includes("accounts.google.com") && pollUrl.includes("challenge"));
-
-          if (!stillOnChallenge) {
-            await logger.log("INFO", `[remove] TOTP verified — URL changed after ${elapsed + TOTP_POLL_INTERVAL_MS}ms. URL: ${pollUrl}`);
-            totpPassed = true;
-            break;
-          }
+        totpSent = true;
+        await logger.log("INFO", "[remove] TOTP submitted, waiting for redirect");
+        if (!await waitForTransition(challenge, 55)) {
+          throw new RemovalReview("REMOVE_UNCONFIRMED", "动态验证后未跳转，已停止重复提交，请核对验证页面");
         }
-
-        if (!totpPassed) {
-          // Still on challenge page after full polling window — retry with a guaranteed-fresh code.
-          await logger.log("WARN", `[remove] Still on TOTP page after ${TOTP_POLL_MAX_MS}ms polling, retrying with fresh code. URL: ${page.url()}`);
-
-          // Always wait for the next 30s TOTP window to ensure a different code
-          const retryRemaining = totpSecondsRemaining();
-          await logger.log("INFO", `[remove] Waiting ${retryRemaining + 1}s for next TOTP window`);
-          await page.waitForTimeout((retryRemaining + 1) * 1000);
-
-          const freshCode = generateTOTP(credentials.totpSecret!);
-          await logger.log("INFO", `[remove] Retry TOTP code: ${freshCode.slice(0, 2)}****`);
-
-          const retryInput = page.locator(
-            'input[type="tel"], input[name="totpPin"], input[id="totpPin"], input[autocomplete="one-time-code"]'
-          );
-          if ((await retryInput.count()) > 0) {
-            await retryInput.first().fill("");
-            await page.waitForTimeout(300);
-            await retryInput.first().fill(freshCode);
-            await retryInput.first().press("Enter");
-
-            // Poll again after retry submission
-            let retryPassed = false;
-            for (let elapsed = 0; elapsed < TOTP_POLL_MAX_MS; elapsed += TOTP_POLL_INTERVAL_MS) {
-              await page.waitForTimeout(TOTP_POLL_INTERVAL_MS);
-              const retryUrl = page.url();
-              const stillOnChallenge = retryUrl.includes("challenge/totp") ||
-                retryUrl.includes("challenge/az") ||
-                (retryUrl.includes("accounts.google.com") && retryUrl.includes("challenge"));
-              if (!stillOnChallenge) {
-                await logger.log("INFO", `[remove] TOTP retry verified — URL changed after ${elapsed + TOTP_POLL_INTERVAL_MS}ms. URL: ${retryUrl}`);
-                retryPassed = true;
-                break;
-              }
-            }
-
-            if (!retryPassed) {
-              throw new Error(
-                `TOTP verification failed after retry — still on challenge page after ${TOTP_POLL_MAX_MS}ms polling. URL: ${page.url()}`
-              );
-            }
-          } else {
-            throw new Error("TOTP input field disappeared during retry — cannot re-submit code");
-          }
-        }
-
-        await page.waitForLoadState("domcontentloaded", { timeout: 60000 });
         continue;
       }
 
@@ -660,11 +682,14 @@ export async function removeMemberOnPage(
           }
           const visiblePwd = page.locator('input[type="password"]:visible');
           if ((await visiblePwd.count()) > 0) {
+            if (passwordSent) throw new RemovalReview("REMOVE_UNCONFIRMED", "Google 再次要求密码，请人工核对");
+            passwordSent = true;
             await visiblePwd.first().fill(credentials.password);
             await visiblePwd.first().press("Enter");
             await logger.log("INFO", "[remove] Password submitted for re-auth");
-            await page.waitForTimeout(5000);
-            await page.waitForLoadState("domcontentloaded", { timeout: 60000 });
+            if (!await waitForTransition(new URL(stepUrl).pathname, 45)) {
+              throw new RemovalReview("REMOVE_UNCONFIRMED", "密码提交后未跳转，请核对验证页面");
+            }
           } else {
             await logger.log("WARN", "[remove] Password input exists but not visible after wait");
           }
@@ -686,6 +711,49 @@ export async function removeMemberOnPage(
         continue;
       }
 
+      // Challenge selection page — pick Google Authenticator (TOTP) or Password
+      if (stepUrl.includes("challenge/selection")) {
+        const totpOption = page.locator(
+          'div[data-challengetype="6"], li:has-text("Google Authenticator"), div[role="link"]:has-text("Authenticator"), li:has-text("身份验证器")'
+        ).first();
+        const pwdOption = page.locator(
+          'div[data-challengetype="1"], li:has-text("Enter your password"), div[role="link"]:has-text("Enter your password")'
+        ).first();
+        if (credentials?.totpSecret && await totpOption.waitFor({ state: "visible", timeout: 3000 }).then(() => true).catch(() => false)) {
+          await logger.log("INFO", "[remove] Re-auth challenge/selection — selecting TOTP (Authenticator)");
+          await totpOption.click().catch(() => {});
+          await page.waitForURL((url) => !url.toString().includes("challenge/selection"), { timeout: 8000 }).catch(() => {});
+          await page.waitForLoadState("domcontentloaded", { timeout: 5000 }).catch(() => {});
+          continue;
+        }
+        if (credentials?.password && await pwdOption.waitFor({ state: "visible", timeout: 2000 }).then(() => true).catch(() => false)) {
+          await logger.log("INFO", "[remove] Re-auth challenge/selection — selecting Password");
+          await pwdOption.click().catch(() => {});
+          await page.waitForURL((url) => !url.toString().includes("challenge/selection"), { timeout: 8000 }).catch(() => {});
+          await page.waitForLoadState("domcontentloaded", { timeout: 5000 }).catch(() => {});
+          continue;
+        }
+      }
+
+      // Device prompt / security key / SMS during re-auth — click "Try another way" to switch to TOTP/password
+      if (
+        (credentials?.totpSecret || credentials?.password) &&
+        (stepUrl.includes("challenge/dp") || stepUrl.includes("challenge/sk") || stepUrl.includes("challenge/ipp"))
+      ) {
+        const tryAnotherWayBtn = page.locator(
+          'button:has-text("Try another way"), button:has-text("尝试其他方式"), button:has-text("嘗試其他方式"), ' +
+          'button:has-text("More ways to verify"), a:has-text("Try another way"), [role="button"]:has-text("Try another way"), ' +
+          'span:has-text("Try another way")'
+        ).first();
+        if (await tryAnotherWayBtn.waitFor({ state: "visible", timeout: 3000 }).then(() => true).catch(() => false)) {
+          await logger.log("INFO", `[remove] Re-auth on ${stepUrl.split("?")[0]} — clicking "Try another way"`);
+          await tryAnotherWayBtn.click().catch(() => {});
+          await page.waitForURL((url) => url.toString() !== stepUrl, { timeout: 8000 }).catch(() => {});
+          await page.waitForLoadState("domcontentloaded", { timeout: 5000 }).catch(() => {});
+          continue;
+        }
+      }
+
       // Unrecognized auth page
       await logger.log("WARN", `[remove] Unrecognized auth page, waiting... URL: ${stepUrl}`);
       await page.waitForTimeout(3000);
@@ -701,12 +769,13 @@ export async function removeMemberOnPage(
         'button:has-text("Xóa"), button:has-text("Xác nhận")'
       );
       if ((await removeFinalBtn.count()) > 0) {
-        // Use force:true to click even if the button is disabled.
-        // Google may disable the button immediately after it starts processing,
-        // which causes Playwright's default click to wait forever for 'enabled' state.
-        await removeFinalBtn.last().click({ force: true }).catch(async () => {
-          await logger.log("WARN", `[remove] Force-click on confirm button failed — removal may already be done`);
-        });
+        if (stepUrl !== "https://myaccount.google.com" + memberPath.replace("/family/member/", "/family/remove/") ||
+            await removeFinalBtn.count() !== 1) {
+          throw new RemovalReview("REMOVE_UNCONFIRMED", "无法唯一确认移除页面和目标成员");
+        }
+        await logger.checkCancelled();
+        await removeFinalBtn.last().click({ timeout: 15_000 });
+        checkRemovalPage(page.url());
         await logger.log("INFO", `[remove] Clicked confirm on /family/remove/ page`);
 
         // Wait for either:
@@ -731,47 +800,48 @@ export async function removeMemberOnPage(
         })();
 
         try {
-          const result = await Promise.race([navigationDone, buttonDisabled]);
-          if (result === "navigated") {
-            await logger.log("INFO", `[remove] Page navigated away from /family/remove/ — removal confirmed`);
-          } else {
-            await logger.log("INFO", `[remove] Confirm button disabled/hidden — Google processed the removal`);
-          }
-          break; // Removal complete
+          await Promise.race([navigationDone, buttonDisabled]);
+          break; // Verify the roster before reporting success.
         } catch {
-          // Button still enabled — continue the loop for another attempt
-          await logger.log("WARN", `[remove] Still on /family/remove/ page, button still enabled — retrying`);
+          checkRemovalPage(page.url());
+          throw new RemovalReview("REMOVE_UNCONFIRMED", "等待移除确认超时，请先同步家庭组名单");
         }
-        continue;
       }
     }
 
     // ── Handle confirmation dialog on member detail page ──
     if (stepUrl.includes("family/member/")) {
-      const confirmBtn = page.locator(CONFIRM_SELECTORS);
+      if (stepUrl !== "https://myaccount.google.com" + memberPath) {
+        throw new RemovalReview("REMOVE_UNCONFIRMED", "成员详情页已变化，请核对目标");
+      }
+      // The original action remains visible while Google redirects. Only click
+      // a dialog, or the action once if re-auth returned to the same member.
+      const confirmBtn = returnedFromAuth ? page.locator(CONFIRM_SELECTORS)
+        : page.locator('[role="dialog"]:visible, dialog:visible').locator(CONFIRM_SELECTORS);
       const btnCount = await confirmBtn.count();
-      if (btnCount > 0) {
+      if (btnCount > 0 && !memberConfirmed) {
+        memberConfirmed = true;
         // Use last() to prefer dialog's confirm button over the original action button behind it.
         // Use short timeout + catch: clicking may trigger navigation to /family/remove/ which
         // can redirect to TOTP/password re-auth. If that happens, click() will throw because
         // the button element gets detached during navigation. That's fine — the main loop's
         // next iteration will detect the TOTP/password page and handle it.
+        await logger.checkCancelled();
         try {
           await confirmBtn.last().click({ timeout: 10_000 });
         } catch (clickErr) {
-          const clickErrMsg = clickErr instanceof Error ? clickErr.message : String(clickErr);
           // Check if page already navigated (TOTP redirect, /family/remove/, etc.)
           const postClickUrl = page.url();
-          if (postClickUrl !== stepUrl) {
+          checkRemovalPage(postClickUrl);
+          if (path() !== memberPath) {
             await logger.log("INFO",
-              `[remove] Confirm click threw (likely navigation/redirect), page moved to: ${postClickUrl}. Will handle in next loop.`
+              `[remove] Confirm click threw (likely navigation/redirect), page moved to: ${path()}. Will handle in next loop.`
             );
           } else {
-            await logger.log("WARN",
-              `[remove] Confirm click failed without navigation: ${clickErrMsg}`
-            );
+            throw clickErr;
           }
         }
+        checkRemovalPage(page.url());
         await logger.log("INFO", `[remove] Clicked confirm/remove at step ${step + 1} (${btnCount} matching buttons)`);
         await page.waitForTimeout(3000);
         await page.waitForLoadState("domcontentloaded", { timeout: 60000 }).catch(() => {});
@@ -785,16 +855,20 @@ export async function removeMemberOnPage(
     await page.waitForTimeout(2000);
   }
 
+  checkRemovalPage(page.url());
   // Final wait for any pending navigation
   await page.waitForTimeout(2000);
   await page.waitForLoadState("domcontentloaded", { timeout: 60000 }).catch(() => {});
 
+  await logger.checkCancelled();
+  checkRemovalPage(page.url());
   // ── Post-removal verification ──
   // Navigate back to family list and confirm the member is gone.
   await page.goto(GOOGLE_FAMILY_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
   await page.waitForTimeout(1000);
   await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
 
+  checkRemovalPage(page.url());
   // Check by email in leaf-node text
   const emailStillPresent = await page.evaluate((targetEmail: string) => {
     const leafEls = Array.from(document.querySelectorAll("*"))
@@ -822,9 +896,7 @@ export async function removeMemberOnPage(
       `Removal verification FAILED: ${email} still on family page ` +
       `(email=${emailStillPresent}, gaia=${gaiaStillPresent})`
     );
-    throw new Error(
-      `REMOVE_VERIFICATION_FAILED: Member ${email} still present on family page after removal attempt`
-    );
+    throw new RemovalReview("REMOVE_UNCONFIRMED", "移除后名单仍显示该成员，已停止重试，请手动核对");
   }
 
   await logger.log("INFO", `Removal verified: ${email} no longer on family page ✓`);
@@ -891,19 +963,6 @@ export async function fallbackFindMember(
     return Array.from(links).map((a) => (a as HTMLAnchorElement).href).filter(Boolean);
   });
   await logger.log("INFO", `S3: Found ${memberHrefs.length} member links`);
-
-  // S3-fast: If we have a known GAIA ID, try to find matching href FIRST
-  if (knownGaiaId) {
-    const gaiaHref = memberHrefs.find((h) => h.includes(`/g/${knownGaiaId}`) || h.includes(`/i/${knownGaiaId}`));
-    if (gaiaHref) {
-      await logger.log("INFO", `S3-fast: Found href matching known GAIA ${knownGaiaId}, navigating directly`);
-      await page.goto(gaiaHref, { waitUntil: "domcontentloaded", timeout: 60000 });
-      await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
-      await page.waitForTimeout(1500);
-      return true;
-    }
-    await logger.log("WARN", `S3-fast: Known GAIA ${knownGaiaId} not found in ${memberHrefs.length} hrefs, falling to blind iteration`);
-  }
 
   for (let i = 0; i < memberHrefs.length; i++) {
     try {

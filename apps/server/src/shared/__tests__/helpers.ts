@@ -1,15 +1,13 @@
 /**
- * Shared test helpers: creates a real PrismaClient connected to the dev SQLite DB
+ * Shared test helpers: creates a real PrismaClient connected to the isolated PostgreSQL database
  * and provides cleanup utilities.
  */
 import { PrismaClient } from "@prisma/client";
 import * as bcrypt from "bcrypt";
-import { resolve } from "node:path";
+
 
 let prisma: PrismaClient | null = null;
-const databaseUrl =
-  process.env.DATABASE_URL ??
-  `file:${resolve(__dirname, "../../../../prisma/test.db").replace(/\\/g, "/")}`;
+const databaseUrl=process.env.DATABASE_URL?.match("/gfa_test(?:[?]|$)")?process.env.DATABASE_URL:"postgresql://localhost:1/gfa_test";
 
 export function getPrisma(): PrismaClient {
   if (!prisma) {

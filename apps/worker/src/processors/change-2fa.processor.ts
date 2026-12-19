@@ -65,7 +65,7 @@ export async function processChange2FA(
     }
 
     // Acquire profile + open AdsPower browser (retries other profiles on failure)
-    const acquired = await pool.acquireAndOpen(workerId, accountId, adspower);
+    const acquired = await pool.acquireAndOpen(workerId, accountId, adspower, { proxyEmail: account.loginEmail });
     profileId = acquired.profileId;
     stopHeartbeat = pool.startHeartbeat(profileId, accountId, workerId);
     await logger.log("INFO", `Change 2FA for account ${account.name}`, { profileId });
@@ -167,7 +167,7 @@ export async function processChange2FA(
     stopHeartbeat?.();
     await browser.disconnect().catch(() => {});
     if (profileId) {
-      await adspower.closeProfile(profileId).catch(() => {});
+      await pool.closeOwned(profileId,workerId,adspower).catch(() => {});
       await pool.release(profileId, workerId).catch(() => {});
     }
     await pool.releaseAccount(accountId, workerId).catch(() => {});

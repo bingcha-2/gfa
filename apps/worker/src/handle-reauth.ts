@@ -654,15 +654,13 @@ async function _handlePassword(
   if ((await visiblePwd.count()) > 0) {
     await visiblePwd.first().fill(password);
 
-    const submitBtn = page.locator(PASSWORD_SUBMIT);
-    if ((await submitBtn.count()) > 0) {
-      try {
-        await submitBtn.first().evaluate((el: HTMLElement) => el.click());
-      } catch {
-        await page.keyboard.press("Enter");
-      }
+    const nextBtn = page.locator('#passwordNext button:visible, button[type="submit"]:visible, button:has-text("Next"):visible, button:has-text("下一步"):visible').first();
+    if (await nextBtn.isVisible().catch(() => false)) {
+      await nextBtn.click({ timeout: 5000 }).catch(async () => {
+        await visiblePwd.first().press("Enter");
+      });
     } else {
-      await page.keyboard.press("Enter");
+      await visiblePwd.first().press("Enter");
     }
 
     await logger.log("INFO", `${logPrefix} Password submitted`);

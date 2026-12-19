@@ -1,3 +1,4 @@
+import { setTaskWindow } from "./manual-window";
 /**
  * Playwright CDP browser context wrapper.
  *
@@ -23,7 +24,7 @@ export class WorkerBrowser {
    *
    * @param cdpUrl  Chromium CDP debug websocket URL from AdsPower
    */
-  async connect(cdpUrl: string): Promise<Page> {
+  async connect(cdpUrl: string, retained = false): Promise<Page> {
     let lastError: any = null;
     const maxAttempts = 5;
     
@@ -56,6 +57,15 @@ export class WorkerBrowser {
 
     const pages0 = contexts[0].pages();
     const existingPage = pages0.length > 0 ? pages0[0] : await contexts[0].newPage();
+
+    await setTaskWindow(existingPage, "minimized");
+
+    if (retained) {
+      // Always start from a blank page without touching the profile's site data.
+      await existingPage.goto("about:blank", { timeout: 10000 });
+      this.page = existingPage;
+      return existingPage;
+    }
 
     // Clean-slate: clear everything for a fresh login.
     // AdsPower clears cache on restart, but this ensures a clean state

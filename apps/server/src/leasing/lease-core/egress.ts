@@ -21,9 +21,9 @@
 import { ProxyAgent, fetch as undiciFetch, type Dispatcher } from "undici";
 import { socksDispatcher } from "fetch-socks";
 
-// Cache dispatchers by proxy URL. Each ProxyAgent/socksDispatcher owns a
-// connection pool, so we reuse one per distinct proxy instead of leaking a fresh
-// pool on every refresh (refreshes recur ~hourly per account).
+// Cache dispatchers by proxy URL with bounded LRU eviction so dynamic
+// sticky-session proxy URLs cannot grow the pool map without limit.
+const MAX_CACHED_DISPATCHERS = 64;
 const dispatcherCache = new Map<string, Dispatcher>();
 
 export function proxyDispatcherFor(rawProxyUrl: string | undefined | null): Dispatcher | undefined {
@@ -31,13 +31,17 @@ export function proxyDispatcherFor(rawProxyUrl: string | undefined | null): Disp
   if (!proxyUrl) return undefined; // no proxy on this account -> direct connection
 
   const cached = dispatcherCache.get(proxyUrl);
-  if (cached) return cached;
+  if (cached) {
+    dispatcherCache.delete(proxyUrl);
+    dispatcherCache.set(proxyUrl, cached);
+    return cached;
+  }
 
   let parsed: URL;
   try {
     parsed = new URL(proxyUrl);
   } catch {
-    throw new Error(`invalid proxyUrl: ${proxyUrl}`);
+    throw new Error("invalid proxyUrl");
   }
   const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
 
@@ -57,10 +61,17 @@ export function proxyDispatcherFor(rawProxyUrl: string | undefined | null): Disp
       ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
     });
   } else {
-    throw new Error(`unsupported proxy scheme "${scheme}" in proxyUrl: ${proxyUrl}`);
+    throw new Error(`unsupported proxy scheme "${scheme}" in proxyUrl`);
   }
 
   dispatcherCache.set(proxyUrl, dispatcher);
+  while (dispatcherCache.size > MAX_CACHED_DISPATCHERS) {
+    const oldestKey = dispatcherCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = dispatcherCache.get(oldestKey);
+    dispatcherCache.delete(oldestKey);
+    void (oldest as { close?: () => Promise<void> } | undefined)?.close?.().catch?.(() => {});
+  }
   return dispatcher;
 }
 
@@ -75,12 +86,35 @@ export function proxyDispatcherFor(rawProxyUrl: string | undefined | null): Disp
  * fallback) so a misconfigured exit proxy fails loudly instead of leaking the
  * datacenter IP.
  */
+export function getGlobalProxyUrl(): string | undefined {
+  const raw = String(process.env.GLOBAL_PROXY_URL || "").trim();
+  return raw || undefined;
+}
+
+export function isLocalUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host === "host.docker.internal" ||
+      host === "server" ||
+      host === "redis"
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function proxyAwareFetch(
   proxyUrl: string | undefined | null,
   url: string,
   init: RequestInit,
 ): Promise<Response> {
-  const dispatcher = proxyDispatcherFor(proxyUrl);
+  const effectiveProxy = String(proxyUrl || "").trim() || (isLocalUrl(url) ? undefined : getGlobalProxyUrl());
+  const dispatcher = proxyDispatcherFor(effectiveProxy);
   const withDispatcher: RequestInit & { dispatcher?: unknown } = { ...init };
   if (dispatcher) withDispatcher.dispatcher = dispatcher;
   const fetchImpl = (dispatcher ? undiciFetch : fetch) as typeof fetch;

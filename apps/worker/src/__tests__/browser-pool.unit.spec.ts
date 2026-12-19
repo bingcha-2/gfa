@@ -62,7 +62,7 @@ describe("BrowserPool.acquire", () => {
     // SET NX was called with correct key and workerId
     expect(redisMock.set).toHaveBeenCalledWith(
       "gfa:pool:profile:profile-a",
-      WORKER_ID,
+      expect.stringMatching(/^unit-worker-1:/),
       "PX",
       expect.any(Number),
       "NX"
@@ -121,7 +121,7 @@ describe("BrowserPool.release", () => {
     expect(typeof script).toBe("string");
     expect(numKeys).toBe(1);
     expect(key).toBe("gfa:pool:profile:profile-z");
-    expect(worker).toBe(WORKER_ID);
+    expect(worker).toMatch(/^unit-worker-2:/);
   });
 
   it("does not throw when Lua returns 0 (lock already expired)", async () => {
@@ -174,4 +174,72 @@ describe("BrowserPool.freeCount", () => {
     const count = await pool.freeCount();
     expect(count).toBe(0);
   });
+});
+
+describe("BrowserPool attempt isolation", () => {
+  it("cannot release, extend or force-close a retry's locks on the same worker", async () => {
+    vi.useFakeTimers();
+    const redis = buildMockRedis();
+    const first = buildPool(["p"], redis);
+    const retry = buildPool(["p"], redis);
+    const worker = "worker-1";
+    await first.acquireForAccount(worker, "a");
+    const oldOwner = redis.set.mock.calls[0][1];
+    const stop = first.startHeartbeat("p", "a", worker);
+    try {
+      // Simulate expiration followed by a retry that acquired both keys.
+      await retry.acquireForAccount(worker, "a");
+      const newOwner = redis.set.mock.calls[2][1];
+      expect(newOwner).not.toBe(oldOwner);
+      expect(redis.set.mock.calls.map((call: string[]) => call[1]))
+        .toEqual([oldOwner, oldOwner, newOwner, newOwner]);
+      redis.get.mockResolvedValue(newOwner);
+      expect(await first.createForceCloseGuard(worker)("p")).toBe(false);
+      expect(await retry.createForceCloseGuard(worker)("p")).toBe(true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await first.release("p", worker);
+      await first.releaseAccount("a", worker);
+      expect(redis.eval.mock.calls.map((call: string[]) => call.slice(2, 4))).toEqual([
+        ["gfa:pool:profile:p", oldOwner], ["gfa:account-lock:a", oldOwner],
+        ["gfa:pool:profile:p", oldOwner], ["gfa:account-lock:a", oldOwner],
+      ]);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not close an occupied temporary browser after an open failure", async () => {
+    const redis = buildMockRedis();
+    const pool = buildPool(["p"], redis);
+    const client = {
+      openProfile: vi.fn().mockRejectedValue(new Error("Temporary profile is still in use")),
+      closeProfile: vi.fn().mockResolvedValue(undefined),
+    };
+    await expect(pool.acquireAndOpen("worker", "a", client as any)).rejects.toThrow("failed to open");
+    expect(client.closeProfile).not.toHaveBeenCalled();
+    expect(redis.eval).toHaveBeenCalledTimes(2);
+  });
+});
+  it("stale owner never closes a reassigned browser",async()=>{
+    const pool=buildPool(["a"],buildMockRedis({eval:vi.fn().mockResolvedValue(0)}));
+    const api={closeProfile:vi.fn()};
+    await pool.closeOwned("a","old",api as any);
+    expect(api.closeProfile).not.toHaveBeenCalled();
+  });
+
+it("uses logical slots even with no templates and fences stale profile requests", async () => {
+  vi.stubEnv("ADSPOWER_TEMPORARY_PROFILES", "1");
+  vi.stubEnv("ADSPOWER_POOL_IDS", "");
+  vi.stubEnv("GFA_BROWSER_CONCURRENCY", "2");
+  try {
+    const redis = buildMockRedis();
+    const pool = new BrowserPool(redis);
+    expect(pool.poolSize).toBe(2);
+    const openProfile = vi.fn().mockResolvedValue({debugUrl:"test"});
+    const result = await pool.acquireSpecificAndOpen("worker","account","old-template",{openProfile} as any);
+    expect(result.profileId).toBe("slot-1");
+    expect(openProfile.mock.calls[0][0]).toBe("slot-1");
+    expect(redis.set.mock.calls[1][0]).toBe("gfa:pool:profile:slot-1");
+  } finally {vi.unstubAllEnvs();}
 });

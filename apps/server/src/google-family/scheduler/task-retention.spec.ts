@@ -14,8 +14,8 @@ describe("task retention", () => {
     await expect(pruneTaskLogsBatch({ $executeRawUnsafe: execute } as any, cutoff, 500)).resolves.toBe(17);
 
     const [sql, ...params] = execute.mock.calls[0];
-    expect(sql).toContain("JOIN Task t ON t.id = tl.taskId");
-    expect(sql).toContain("LIMIT ?");
+    expect(sql).toContain('JOIN "Task" t ON t.id = tl."taskId"');
+    expect(sql).toContain("LIMIT $6");
     expect(params).toEqual([...TASK_CLEANUP_STATUSES, cutoff, 500]);
     expect(params).not.toContain("FAILED_RETRYABLE");
     expect(params).not.toContain("MANUAL_REVIEW");
@@ -27,7 +27,7 @@ describe("task retention", () => {
     const cutoff = new Date("2026-06-30T00:00:00.000Z");
 
     await expect(pruneTasksBatch({ $executeRawUnsafe: execute } as any, cutoff, 200)).resolves.toBe(5);
-    expect(execute.mock.calls[0][0]).toContain("DELETE FROM Task WHERE rowid IN");
+    expect(execute.mock.calls[0][0]).toContain('DELETE FROM "Task" WHERE id IN');
     expect(execute.mock.calls[0].slice(1)).toEqual([...TASK_CLEANUP_STATUSES, cutoff, 200]);
   });
 });

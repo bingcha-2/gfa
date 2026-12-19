@@ -1,3 +1,13 @@
+import { familyProxyUrl, parseCredentialLines } from "@gfa/shared";
+import { Prisma } from "@prisma/client";
+import { resolveServerAccountProxySession } from "./family-proxy-session";
+import { familyProbeQueue } from "./probe-queue";
+import { Interval } from "@nestjs/schedule";
+import { ANTIGRAVITY_OAUTH_CLIENT_ID, ANTIGRAVITY_OAUTH_CLIENT_SECRET } from "../../leasing/rosetta/google-api";
+import {childHealth, probeHealth} from "./child-health";
+import {allocateSeats} from "./allocate-seats";
+import { createHash } from "node:crypto";
+import { manualFamilyWhere } from "../family-group/invite-eligibility";
 /**
  * AgentAccountService — manages child/proxy account lifecycle.
  *
@@ -18,7 +28,7 @@ import { Queue } from "bullmq";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { proxyAwareFetch } from "../../leasing/lease-core/egress";
+import { isLocalUrl, proxyAwareFetch } from "../../leasing/lease-core/egress";
 import { PrismaService } from "../../shared/prisma/prisma.service";
 import {
   QUEUE_NAMES,
@@ -80,6 +90,7 @@ export class AgentAccountService {
       data: {
         loginEmail,
         loginPassword: cred.loginPassword,
+        autoCheckAt: new Date(),
         totpSecret: cred.totpSecret,
         recoveryEmail: cred.recoveryEmail,
         status: "REGISTERED",
@@ -124,7 +135,7 @@ export class AgentAccountService {
     page?: number;
     pageSize?: number;
   }) {
-    const where: any = {};
+    const where: any = { archivedAt: null };
     if (filters?.status && filters.status !== 'all') where.status = filters.status;
     if (filters?.pool) where.pool = filters.pool;
     if (filters?.banned === 'true') where.banned = true;
@@ -157,19 +168,19 @@ export class AgentAccountService {
     const [total, registered, phoneVerified, inGroup, uploaded, removed,
            pending, noBan, noBanActive, noBanBanned, banRisk, banRiskActive, banRiskBanned] =
       await Promise.all([
-        this.prisma.agentAccount.count(),
-        this.prisma.agentAccount.count({ where: { status: "REGISTERED" } }),
-        this.prisma.agentAccount.count({ where: { status: "PHONE_VERIFIED" } }),
-        this.prisma.agentAccount.count({ where: { status: "IN_GROUP" } }),
-        this.prisma.agentAccount.count({ where: { status: "UPLOADED" } }),
-        this.prisma.agentAccount.count({ where: { status: "REMOVED" } }),
-        this.prisma.agentAccount.count({ where: { pool: "pending" } }),
-        this.prisma.agentAccount.count({ where: { pool: "no_ban" } }),
-        this.prisma.agentAccount.count({ where: { pool: "no_ban", banned: false } }),
-        this.prisma.agentAccount.count({ where: { pool: "no_ban", banned: true } }),
-        this.prisma.agentAccount.count({ where: { pool: "ban_risk" } }),
-        this.prisma.agentAccount.count({ where: { pool: "ban_risk", banned: false } }),
-        this.prisma.agentAccount.count({ where: { pool: "ban_risk", banned: true } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, status: "REGISTERED" } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, status: "PHONE_VERIFIED" } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, status: "IN_GROUP" } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, status: "UPLOADED" } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, status: "REMOVED" } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, pool: "pending" } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, pool: "no_ban" } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, pool: "no_ban", banned: false } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, pool: "no_ban", banned: true } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, pool: "ban_risk" } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, pool: "ban_risk", banned: false } }),
+        this.prisma.agentAccount.count({ where: { archivedAt: null, pool: "ban_risk", banned: true } }),
       ]);
     return {
       total, registered, phoneVerified, inGroup, uploaded, removed,
@@ -185,118 +196,138 @@ export class AgentAccountService {
 
   /**
    * Bulk import child account credentials.
-   * Same format as bulk account import:
-   *   email---password---totpSecret
-   *   email——password——totpSecret
-   *   email|password|totpSecret
+   * Supports universal delimiter auto-detection (----, ---, ——, |, Tab, :)
+   * plus inline 1//... refreshToken capture and non-destructive existing email reporting.
    */
-  async bulkImport(rawLines: string[]) {
-    const lines = rawLines.map((l) => {
-      let trimmed = l.trim();
-      if (!trimmed) return "";
-      // Detect lines with spaces between every character (e.g. copy from some UIs).
-      // Heuristic: if spaces make up >= 40% of the line and removing them yields
-      // a valid-looking credential string, strip all spaces.
-      const spaceCount = (trimmed.match(/ /g) || []).length;
-      const nonSpaceCount = trimmed.replace(/ /g, "").length;
-      if (spaceCount > 0 && nonSpaceCount > 0 && spaceCount / (spaceCount + nonSpaceCount) >= 0.35) {
-        const collapsed = trimmed.replace(/ /g, "");
-        // Only accept if it looks like a credential line (has @ and a delimiter)
-        if (collapsed.includes("@") && (collapsed.includes("---") || collapsed.includes("——") || collapsed.includes("|"))) {
-          trimmed = collapsed;
-        }
-      }
-      return trimmed;
-    }).filter((l) => l && !l.startsWith("#"));
-
+  async bulkImport(
+    rawLines: string[],
+    opts?: { overwriteExisting?: boolean; unarchiveExisting?: boolean },
+  ) {
+    const parseRes = parseCredentialLines(rawLines);
     const created: string[] = [];
+    const updated: string[] = [];
     const skipped: string[] = [];
-    const errors: string[] = [];
+    const errors: string[] = [...parseRes.errors];
+    const existingDetails: Array<{
+      email: string;
+      archived: boolean;
+      archivedAt: Date | null;
+      archiveReason: string | null;
+      archiveNote: string | null;
+      status: string;
+      pool: string;
+      banned: boolean;
+      hasToken: boolean;
+      motherEmail: string | null;
+      health: ReturnType<typeof childHealth> | null;
+    }> = [];
 
-    const parsed: ImportLine[] = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      let email: string;
-      let password: string;
-      let totpSecret: string | undefined;
-      let recoveryEmail: string | undefined;
-
-      if (line.includes("---")) {
-        const parts = line.split(/-{3,}/).map((p) => p.trim());
-        if (parts.length < 2) {
-          errors.push(`Line ${i + 1}: 格式错误，至少需要 邮箱---密码`);
-          continue;
-        }
-        email = parts[0];
-        password = parts[1];
-        for (const field of parts.slice(2).filter(Boolean)) {
-          if (field.includes("@") && !recoveryEmail) {
-            recoveryEmail = field;
-          } else if (!totpSecret) {
-            totpSecret = this.extractTotp(field);
-          }
-        }
-      } else if (line.includes("——")) {
-        const parts = line.split("——").map((p) => p.trim());
-        if (parts.length < 2) {
-          errors.push(`Line ${i + 1}: 格式错误，至少需要 邮箱——密码`);
-          continue;
-        }
-        email = parts[0];
-        password = parts[1];
-        if (parts[2]) totpSecret = this.extractTotp(parts[2]);
-      } else if (line.includes("|")) {
-        const parts = line.split("|").map((p) => p.trim());
-        if (parts.length < 2) {
-          errors.push(`Line ${i + 1}: 格式错误，至少需要 邮箱|密码`);
-          continue;
-        }
-        email = parts[0];
-        password = parts[1];
-        if (parts[2]) totpSecret = this.extractTotp(parts[2]);
-      } else {
-        errors.push(`Line ${i + 1}: 格式错误，请使用 ---、——或 | 分隔符`);
-        continue;
-      }
-
-      if (!email.includes("@")) {
-        errors.push(`Line ${i + 1}: 无效邮箱 "${email}"`);
-        continue;
-      }
-      if (!password.trim()) {
-        errors.push(`Line ${i + 1}: 密码不能为空`);
-        continue;
-      }
-
-      parsed.push({ loginEmail: email, loginPassword: password, totpSecret, recoveryEmail });
-    }
-
-    // Batch-check existing
-    const candidateEmails = parsed.map((p) => p.loginEmail);
-    const existing = await this.prisma.agentAccount.findMany({
-      where: { loginEmail: { in: candidateEmails } },
-      select: { loginEmail: true },
-    });
-    const existingSet = new Set(existing.map((a) => a.loginEmail.toLowerCase()));
+    const parsed = parseRes.parsed;
+    const candidateEmails = [...new Set(parsed.map((p) => p.loginEmail.toLowerCase()))];
+    const [existingRows, motherMap] = await Promise.all([
+      candidateEmails.length
+        ? this.prisma.agentAccount.findMany({
+            where: {
+              OR: candidateEmails.map((e) => ({
+                loginEmail: { equals: e, mode: "insensitive" },
+              })),
+            },
+            select: {
+              id: true,
+              loginEmail: true,
+              archivedAt: true,
+              archiveReason: true,
+              archiveNote: true,
+              status: true,
+              pool: true,
+              banned: true,
+              refreshToken: true,
+              health: true,
+            },
+          })
+        : Promise.resolve([]),
+      candidateEmails.length ? this.resolveMotherEmailsByChild() : Promise.resolve(new Map<string, string>()),
+    ]);
+    const existingMap = new Map(existingRows.map((a) => [a.loginEmail.toLowerCase(), a]));
 
     for (const item of parsed) {
-      if (existingSet.has(item.loginEmail.toLowerCase())) {
-        skipped.push(item.loginEmail);
+      const existing = existingMap.get(item.loginEmail.toLowerCase());
+      if (existing) {
+        if (opts?.overwriteExisting !== true) {
+          skipped.push(existing.loginEmail);
+          existingDetails.push({
+            email: existing.loginEmail,
+            archived: Boolean(existing.archivedAt),
+            archivedAt: existing.archivedAt,
+            archiveReason: existing.archiveReason,
+            archiveNote: existing.archiveNote,
+            status: existing.status,
+            pool: existing.pool,
+            banned: existing.banned,
+            hasToken: Boolean(existing.refreshToken?.trim()),
+            motherEmail: motherMap.get(existing.loginEmail.toLowerCase()) ?? null,
+            health: childHealth(existing.health) ?? null,
+          });
+          continue;
+        }
+
+        await this.prisma.agentAccount.update({
+          where: { id: existing.id },
+          data: {
+            loginPassword: item.loginPassword,
+            ...(item.totpSecret !== undefined ? { totpSecret: item.totpSecret } : {}),
+            ...(item.recoveryEmail !== undefined ? { recoveryEmail: item.recoveryEmail } : {}),
+            ...(item.notes !== undefined ? { notes: item.notes } : {}),
+            ...(item.refreshToken
+              ? {
+                  refreshToken: item.refreshToken,
+                  tokenObtainedAt: new Date(),
+                  health: Prisma.DbNull,
+                  autoCheckAt: new Date(),
+                  ...(existing.status === "REGISTERED" ? { status: "PHONE_VERIFIED" } : {}),
+                }
+              : {}),
+            ...(opts?.unarchiveExisting === true
+              ? { archivedAt: null, archiveReason: null, archiveNote: null }
+              : {}),
+          },
+        });
+        updated.push(existing.loginEmail);
         continue;
       }
 
       try {
-        await this.prisma.agentAccount.create({
+        const createdRow = await this.prisma.agentAccount.create({
           data: {
             loginEmail: item.loginEmail,
+            autoCheckAt: new Date(),
             loginPassword: item.loginPassword,
             totpSecret: item.totpSecret,
             recoveryEmail: item.recoveryEmail,
-            status: "REGISTERED",
+            notes: item.notes,
+            ...(item.refreshToken
+              ? {
+                  refreshToken: item.refreshToken,
+                  tokenObtainedAt: new Date(),
+                  status: "PHONE_VERIFIED",
+                }
+              : { status: "REGISTERED" }),
           },
+          select: { id: true },
         });
         created.push(item.loginEmail);
+        existingMap.set(item.loginEmail.toLowerCase(), {
+          id: createdRow.id,
+          loginEmail: item.loginEmail,
+          archivedAt: null,
+          archiveReason: null,
+          archiveNote: null,
+          status: item.refreshToken ? "PHONE_VERIFIED" : "REGISTERED",
+          pool: "pending",
+          banned: false,
+          refreshToken: item.refreshToken ?? null,
+          health: null,
+        });
       } catch (err: any) {
         if (err?.code === "P2002") {
           skipped.push(item.loginEmail);
@@ -307,12 +338,15 @@ export class AgentAccountService {
     }
 
     return {
-      total: lines.length,
+      total: parseRes.rawCount,
       created: created.length,
+      updated: updated.length,
       skipped: skipped.length,
       errorCount: errors.length,
       createdEmails: created,
+      updatedEmails: updated,
       skippedEmails: skipped,
+      existingDetails,
       errors,
     };
   }
@@ -349,7 +383,7 @@ export class AgentAccountService {
    */
   async triggerPhoneVerify(id: string) {
     const account = await this.prisma.agentAccount.findUnique({ where: { id } });
-    if (!account) throw new NotFoundException("AgentAccount not found");
+    if (!account || account.archivedAt) throw new NotFoundException("子号不存在或已归档");
 
     // Get available phones
     const phones = await this.prisma.phonePool.findMany({
@@ -394,10 +428,28 @@ export class AgentAccountService {
   /**
    * Trigger OAuth for an agent account (to get refresh_token without phone verify).
    */
-  async triggerOAuth(id: string) {
+  async triggerOAuth(id: string, smsUnlockCode?: string, opts?: { disableSmsUnlock?: boolean }) {
     const account = await this.prisma.agentAccount.findUnique({ where: { id } });
     if (!account) throw new NotFoundException("AgentAccount not found");
+    if (account.archivedAt || account.banned) throw new BadRequestException("该子号已停用");
+    if (!account.loginPassword?.trim()) {
+      throw new BadRequestException("该子号缺少登录密码，请使用 AdsPower 或手动授权");
+    }
+    if (account.lastTaskId) {
+      const active = await this.prisma.task.findUnique({
+        where: { id: account.lastTaskId },
+        select: { type: true, status: true },
+      });
+      if (
+        active &&
+        active.type === TASK_TYPES.oauthAuthorize &&
+        (active.status === "PENDING" || active.status === "RUNNING")
+      ) {
+        throw new BadRequestException("该子号已有自动授权任务正在执行中");
+      }
+    }
 
+    const trimmedCode = smsUnlockCode?.trim();
     const payload: AutomationPayload = {
       action: "oauth",
       credentials: {
@@ -405,6 +457,8 @@ export class AgentAccountService {
         password: account.loginPassword,
         totpSecret: account.totpSecret ?? undefined,
       },
+      ...(trimmedCode ? { smsUnlockCode: trimmedCode } : {}),
+      ...(opts?.disableSmsUnlock ? { disableSmsUnlock: true } : {}),
     };
 
     const task = await this.prisma.task.create({
@@ -412,18 +466,30 @@ export class AgentAccountService {
         type: TASK_TYPES.oauthAuthorize as any,
         status: "PENDING",
         source: "agent-account",
-        payload: JSON.stringify({ action: "oauth", email: account.loginEmail }),
+        payload: JSON.stringify({
+          action: "oauth",
+          email: account.loginEmail,
+          childAccountId: account.id,
+          accountRole: "child",
+          ...(opts?.disableSmsUnlock === true ? { disableSmsUnlock: true } : {}),
+        }),
       },
-    });
-
-    await this.automationQueue.add("oauth", { ...payload, taskId: task.id }, {
-      ...JOB_DEFAULTS,
-      jobId: `automation-${task.id}`,
     });
 
     await this.prisma.agentAccount.update({
       where: { id },
       data: { lastTaskId: task.id },
+    });
+
+    await this.automationQueue.add("oauth", { ...payload, taskId: task.id }, {
+      ...JOB_DEFAULTS,
+      jobId: `automation-${task.id}`,
+    }).catch(async (error) => {
+      await this.prisma.task.updateMany({
+        where: { id: task.id, status: "PENDING" },
+        data: { status: "FAILED_FINAL", lastErrorCode: "OAUTH_QUEUE_FAILED", finishedAt: new Date() },
+      });
+      throw error;
     });
 
     return { taskId: task.id, email: account.loginEmail, status: "PENDING" };
@@ -432,17 +498,17 @@ export class AgentAccountService {
   /**
    * Trigger accept-invite for an agent account.
    */
-  async triggerAcceptInvite(id: string) {
+  async triggerAcceptInvite(id: string, opts?: { disableSmsUnlock?: boolean; skipRtCapture?: boolean }) {
     const account = await this.prisma.agentAccount.findUnique({ where: { id } });
     if (!account) throw new NotFoundException("AgentAccount not found");
 
-    // Get available phones for proactive phone verify
-    const phones = await this.prisma.phonePool.findMany({
-      where: { status: "available" },
-      orderBy: { usedCount: "asc" },
-      take: 5,
-      select: { phoneNumber: true, countryCode: true, smsUrl: true },
-    });
+    const child = (await this.memberships()).find(row => row.id === id);
+    if (child?.joinState) throw new BadRequestException("已有进组任务，请先确认同步结果");
+    if (!child || child.isMother || child.banned || child?.health?.blocked || (child?.memberships.length ?? 0) > 1)
+      throw new BadRequestException("账号身份或所属家庭组需要人工核对");
+    const member = child?.memberships[0];
+    if (member?.status === "ACTIVE") throw new BadRequestException("该子号已加入家庭组");
+    const target = member?.familyGroup;
 
     const payload: AutomationPayload = {
       action: "accept-invite",
@@ -451,26 +517,44 @@ export class AgentAccountService {
         password: account.loginPassword,
         totpSecret: account.totpSecret ?? undefined,
       },
-      phones: phones.length > 0 ? phones : undefined,
+      ...(opts?.disableSmsUnlock ? { disableSmsUnlock: true } : {}),
+      ...(opts?.skipRtCapture ? { skipRtCapture: true } : {}),
     };
 
     const task = await this.prisma.task.create({
       data: {
         type: TASK_TYPES.acceptInvite as any,
         status: "PENDING",
-        source: "agent-account",
-        payload: JSON.stringify({ action: "accept-invite", email: account.loginEmail }),
+        source: target ? "console-family" : "agent-account",
+        familyGroupId: target?.id,
+        accountId: target?.accountId,
+        payload: JSON.stringify({
+          action: "accept-invite",
+          email: account.loginEmail,
+          memberEmail: account.loginEmail,
+          childAccountId: account.id,
+          accountRole: "child",
+          ...(target?.id ? { familyGroupId: target.id } : {}),
+          ...(target?.account?.loginEmail ? { motherEmail: target.account.loginEmail } : {}),
+          ...(opts?.disableSmsUnlock === true ? { disableSmsUnlock: true } : {}),
+          ...(opts?.skipRtCapture === true ? { skipRtCapture: true } : {}),
+        }),
       },
-    });
-
-    await this.automationQueue.add("accept-invite", { ...payload, taskId: task.id }, {
-      ...JOB_DEFAULTS,
-      jobId: `automation-${task.id}`,
     });
 
     await this.prisma.agentAccount.update({
       where: { id },
       data: { lastTaskId: task.id },
+    });
+    await this.automationQueue.add("accept-invite", { ...payload, taskId: task.id }, {
+      ...JOB_DEFAULTS,
+      jobId: `automation-${task.id}`,
+    }).catch(async error => {
+      await this.prisma.task.updateMany({
+        where: { id: task.id, status: "PENDING" },
+        data: { status: "FAILED_FINAL", lastErrorCode: "JOIN_QUEUE_FAILED", finishedAt: new Date() },
+      });
+      throw error;
     });
 
     return { taskId: task.id, email: account.loginEmail, status: "PENDING" };
@@ -627,7 +711,9 @@ export class AgentAccountService {
           ?? payload?.result?.refresh_token;
 
         if (refreshToken && typeof refreshToken === "string") {
-          const newStatus = account.status === "REGISTERED" ? "PHONE_VERIFIED" : account.status;
+          // Older tasks could report SUCCESS despite a pending verification.
+          const newStatus = account.status === "REGISTERED" && !payload.validationRequired && !payload.restrictedAge
+            ? "PHONE_VERIFIED" : account.status;
           await this.prisma.agentAccount.update({
             where: { id: agentAccountId },
             data: {
@@ -682,7 +768,7 @@ export class AgentAccountService {
       throw new BadRequestException("targetPool must be no_ban or ban_risk");
 
     const accounts = await this.prisma.agentAccount.findMany({
-      where: { id: { in: ids }, pool: "pending" },
+      where: { archivedAt: null, id: { in: ids }, pool: "pending" },
     });
 
     const moved: Array<{ id: string; email: string; token: string }> = [];
@@ -761,10 +847,1138 @@ export class AgentAccountService {
    *   - Available slots
    *   - Subscription expiry
    */
+  async memberships(includeArchived = false) {
+    const [children, members, authorized, mothers] = await this.prisma.$transaction([
+      this.prisma.agentAccount.findMany({
+        where: includeArchived ? {} : { archivedAt: null },
+        select: { archivedAt: true, archiveReason: true, archiveNote: true, id: true, loginEmail: true, loginPassword: true, banned: true, health:true, autoCheckAt:true, autoCheckNote:true, lastTaskId: true }, orderBy: { createdAt: "desc" },
+      }),
+      this.prisma.familyMember.findMany({
+        where: { status: { in: ["ACTIVE", "PENDING"] } },
+        select: { email: true, status: true, createdAt: true, joinedAt: true, familyGroup: { select: {
+          id: true, accountId: true, groupName: true, availableSlots: true, memberCount: true, lastSyncedAt: true,
+          account: { select: { id: true, loginEmail: true, subscriptionPlan: true, subscriptionStatus: true, subscriptionExpiresAt: true, archivedAt: true, health: true } },
+        } } },
+      }),
+      this.prisma.agentAccount.findMany({ where: { refreshToken: { not: null }, NOT: { refreshToken: "" } }, select: { id: true } }),
+      this.prisma.account.findMany({ select: { loginEmail: true } }),
+    ]);
+    const tokens = new Set(authorized.map(row => row.id));
+    const key = (email: string) => email.trim().toLowerCase();
+    const owners = new Set(mothers.map(row => key(row.loginEmail)));
+    const index = new Map<string, typeof members>();
+    for (const row of members) {
+      const email = key(row.email);
+      const matches = index.get(email) ?? [];
+      matches.push(row);
+      index.set(email, matches);
+    }
+    const taskIds = children.flatMap(c => c.lastTaskId ? [c.lastTaskId, "join-sync-" + c.lastTaskId] : []);
+    const tasks = await this.prisma.task.findMany({
+      where: {
+        id: { in: taskIds },
+        source: { in: ["console-family", "after-family-join", "agent-account"] },
+      },
+      select: {
+        id: true,
+        type: true,
+        source: true,
+        status: true,
+        lastErrorMessage: true,
+        finishedAt: true,
+        createdAt: true,
+        familyGroup: { select: { lastSyncedAt: true } },
+      },
+    });
+    const taskById = new Map(tasks.map(task => [task.id, task]));
+    const verificationStore = this.readVerificationStore();
+    return children.map(({lastTaskId, loginPassword, ...child}) => {
+      const memberships = index.get(key(child.loginEmail)) ?? [];
+      const lastTask = lastTaskId ? taskById.get(lastTaskId) : undefined;
+      const join = lastTask && lastTask.source !== "agent-account" ? lastTask : undefined;
+      let joinState: string | null = null;
+      if (join && !memberships.some(m => m.status === "ACTIVE")) {
+        const sync = taskById.get("join-sync-" + lastTaskId);
+        if (join.status === "PENDING" || join.status === "RUNNING") joinState = "进组中";
+        else if (join.status === "INVITE_SENT") joinState = sync && ["FAILED_FINAL","MANUAL_REVIEW","CANCELLED"].includes(sync.status) ? "已接受，待核对母号" : "已接受，正在同步母号";
+        else if (join.status === "SUCCESS") {
+          const lastRead = join.familyGroup?.lastSyncedAt;
+          const syncing = sync?.status === "PENDING" || sync?.status === "RUNNING";
+          const needsRead = !lastRead || lastRead < (sync?.finishedAt ?? join.finishedAt ?? join.createdAt);
+          if (syncing || needsRead) {
+            const failed = sync ? !syncing && sync.status !== "SUCCESS" : Date.now() - join.createdAt.getTime() > 600000;
+            joinState = failed ? "已接受，待核对母号" : "已接受，正在同步母号";
+          }
+        }
+      }
+      let oauthState: string | null = null;
+      let oauthError: string | null = null;
+      if (lastTask && lastTask.type === TASK_TYPES.oauthAuthorize) {
+        if (lastTask.status === "PENDING" || lastTask.status === "RUNNING") {
+          oauthState = "授权中";
+        } else if (lastTask.status === "MANUAL_REVIEW") {
+          oauthState = "需人工核对";
+          oauthError = lastTask.lastErrorMessage ?? null;
+        } else if (lastTask.status === "FAILED_FINAL" || lastTask.status === "FAILED_RETRYABLE") {
+          oauthState = "授权失败";
+          oauthError = lastTask.lastErrorMessage ?? null;
+        }
+      }
+      const ver = verificationStore[child.id];
+      const staleUnlock =
+        ver?.status === "UNLOCKING" &&
+        Date.now() - new Date(ver.checkedAt).getTime() > 10 * 60_000;
+      const normalizedMemberships = memberships.map((m) => ({
+        ...m,
+        familyGroup: {
+          ...m.familyGroup,
+          account: {
+            ...m.familyGroup.account,
+            health: childHealth((m.familyGroup.account as any).health) ?? null,
+          },
+        },
+      }));
+      return {
+        ...child,
+        health: childHealth(child.health),
+        autoCheckNote: this.checking.has(child.id) ? "检测中" : child.autoCheckNote,
+        hasPassword: Boolean(loginPassword?.trim()),
+        joinState,
+        oauthState,
+        oauthError,
+        lastTaskId: lastTaskId ?? null,
+        lastTask: lastTask
+          ? {
+              id: lastTask.id,
+              type: lastTask.type,
+              status: lastTask.status,
+              createdAt: lastTask.createdAt,
+              finishedAt: lastTask.finishedAt,
+              lastErrorMessage: lastTask.lastErrorMessage,
+            }
+          : null,
+        hasToken: tokens.has(child.id),
+        isMother: owners.has(key(child.loginEmail)),
+        memberships: normalizedMemberships,
+        verificationStatus: staleUnlock ? "CHECK_FAILED" : (ver?.status ?? null),
+        verificationCheckedAt: ver?.checkedAt ?? null,
+        verificationReason: staleUnlock ? "二验状态超时，请重新检查" : (ver?.reason ?? null),
+        smsUnlockUsed: ver?.smsUnlockUsed ?? false,
+      };
+    });
+  }
+
+  // ── 2nd Verification (VALIDATION_REQUIRED) Check & Batch SMS Unlock ──
+
+  private getVerificationStorePath(): string {
+    const baseDir = path.dirname(this.getRosettaDataDir());
+    return path.join(baseDir, "child-verification-status.json");
+  }
+
+  private readVerificationStore(): Record<string, {
+    status: "VERIFIED" | "NEEDS_VERIFICATION" | "UNLOCKING" | "CHECK_FAILED";
+    checkedAt: string;
+    reason?: string;
+    smsUnlockUsed?: boolean;
+    smsUnlockJobToken?: string;
+    projectId?: string;
+  }> {
+    const file = this.getVerificationStorePath();
+    try {
+      if (fs.existsSync(file)) {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (parsed && typeof parsed === "object") return parsed;
+      }
+    } catch { /* ignore corrupted cache */ }
+    return {};
+  }
+
+  private writeVerificationRecord(
+    accountId: string,
+    record: {
+      status: "VERIFIED" | "NEEDS_VERIFICATION" | "UNLOCKING" | "CHECK_FAILED";
+      checkedAt: string;
+      reason?: string;
+      smsUnlockUsed?: boolean;
+      smsUnlockJobToken?: string;
+      projectId?: string;
+    },
+  ) {
+    const file = this.getVerificationStorePath();
+    const store = this.readVerificationStore();
+    store[accountId] = record;
+    const dir = path.dirname(file);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(store, null, 2), "utf8");
+  }
+
+  private parseSmsUnlockCodes(raw?: string | string[]): string[] {
+    const parts = Array.isArray(raw)
+      ? raw.flatMap((item) => String(item || "").split(/[\s,;]+/))
+      : String(raw || "").split(/[\s,;]+/);
+    const seen = new Set<string>();
+    const codes: string[] = [];
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        codes.push(trimmed);
+      }
+    }
+    return codes;
+  }
+
+  private maskSmsUnlockCode(code: string): string {
+    if (code.length <= 14) return "••••";
+    return `${code.slice(0, 10)}…${code.slice(-4)}`;
+  }
+
+  private getSmsUnlockBaseUrl(): string {
+    return (process.env.SMS_UNLOCK_BASE_URL || "https://dispatch.aimgen.tech").replace(/\/+$/, "");
+  }
+
+  private getSmsUnlockCodesStorePath(): string {
+    const baseDir = path.dirname(this.getRosettaDataDir());
+    return path.join(baseDir, "sms-unlock-codes.json");
+  }
+
+  private readSavedSmsUnlockCodes(): { codes: string[]; updatedAt: string | null } {
+    const file = this.getSmsUnlockCodesStorePath();
+    try {
+      if (fs.existsSync(file)) {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { codes?: unknown; updatedAt?: unknown };
+        const codes = Array.isArray(parsed?.codes)
+          ? this.parseSmsUnlockCodes(parsed.codes.map((c) => String(c || "")))
+          : [];
+        const updatedAt = typeof parsed?.updatedAt === "string" ? parsed.updatedAt : null;
+        return { codes, updatedAt };
+      }
+    } catch { /* ignore corrupted store */ }
+    return { codes: [], updatedAt: null };
+  }
+
+  private writeSavedSmsUnlockCodes(codes: string[]): { codes: string[]; updatedAt: string } {
+    const deduped = this.parseSmsUnlockCodes(codes);
+    const updatedAt = new Date().toISOString();
+    const file = this.getSmsUnlockCodesStorePath();
+    const dir = path.dirname(file);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ codes: deduped, updatedAt }, null, 2), "utf8");
+    return { codes: deduped, updatedAt };
+  }
+
+  private async validateSmsUnlockCodes(codes: string[]): Promise<{
+    serviceEnabled: boolean;
+    usableItems: Array<{ code: string; isMetered: boolean }>;
+    itemByCode: Map<string, { valid: boolean; canSubmit: boolean; mode?: string; status?: string }>;
+    pollTimeoutSec?: number;
+    error?: string;
+  }> {
+    const itemByCode = new Map<string, { valid: boolean; canSubmit: boolean; mode?: string; status?: string }>();
+    const uniqueCodes = this.parseSmsUnlockCodes(codes);
+    if (uniqueCodes.length === 0) {
+      return { serviceEnabled: true, usableItems: [], itemByCode };
+    }
+    const baseUrl = this.getSmsUnlockBaseUrl();
+    const usableItems: Array<{ code: string; isMetered: boolean }> = [];
+    const seenUsable = new Set<string>();
+    let pollTimeoutSec: number | undefined;
+    const BATCH_SIZE = 10;
+
+    try {
+      for (let i = 0; i < uniqueCodes.length; i += BATCH_SIZE) {
+        const batch = uniqueCodes.slice(i, i + BATCH_SIZE);
+        const res = await proxyAwareFetch(
+          isLocalUrl(baseUrl) ? undefined : familyProxyUrl(process.env),
+          `${baseUrl}/api/sms-unlock/validate`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(batch.length === 1 ? { code: batch[0] } : { codes: batch }),
+            signal: AbortSignal.timeout(15_000),
+          },
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          serviceEnabled?: boolean;
+          code?: string;
+          valid?: boolean;
+          mode?: string;
+          status?: string;
+          canSubmit?: boolean;
+          pollTimeoutSec?: number;
+          items?: Array<{ code?: string; valid?: boolean; mode?: string; status?: string; canSubmit?: boolean }>;
+          error?: string;
+        };
+        if (!res.ok) {
+          return { serviceEnabled: false, usableItems: [], itemByCode, error: data.error || `HTTP ${res.status}` };
+        }
+        if (data.serviceEnabled === false) {
+          return { serviceEnabled: false, usableItems: [], itemByCode, error: "二验服务当前维护中" };
+        }
+        if (typeof data.pollTimeoutSec === "number" && data.pollTimeoutSec > 0) {
+          pollTimeoutSec = pollTimeoutSec ? Math.max(pollTimeoutSec, data.pollTimeoutSec) : data.pollTimeoutSec;
+        }
+        const items = Array.isArray(data.items) ? data.items : [];
+        let batchMatched = false;
+        for (const item of items) {
+          if (item.code) {
+            batchMatched = true;
+            const canSubmit = Boolean(item.valid && item.canSubmit && item.mode === "auto_sms");
+            itemByCode.set(item.code, {
+              valid: Boolean(item.valid),
+              canSubmit,
+              mode: item.mode,
+              status: item.status,
+            });
+            if (canSubmit && !seenUsable.has(item.code)) {
+              seenUsable.add(item.code);
+              usableItems.push({
+                code: item.code,
+                isMetered: item.code.toUpperCase().startsWith("GUNLOCKBILL-"),
+              });
+            }
+          }
+        }
+        if (!batchMatched && data.code) {
+          const canSubmit = Boolean(data.canSubmit && data.mode === "auto_sms");
+          itemByCode.set(data.code, {
+            valid: data.valid !== false && canSubmit,
+            canSubmit,
+            mode: data.mode,
+            status: data.status,
+          });
+          if (canSubmit && !seenUsable.has(data.code)) {
+            seenUsable.add(data.code);
+            usableItems.push({
+              code: data.code,
+              isMetered: data.code.toUpperCase().startsWith("GUNLOCKBILL-"),
+            });
+          }
+        }
+      }
+      return {
+        serviceEnabled: true,
+        usableItems,
+        itemByCode,
+        pollTimeoutSec,
+      };
+    } catch (err) {
+      return {
+        serviceEnabled: false,
+        usableItems: [],
+        itemByCode,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async getSmsUnlockCodeStatus() {
+    const saved = this.readSavedSmsUnlockCodes();
+    const envCodes = this.parseSmsUnlockCodes(process.env.SMS_UNLOCK_CODES);
+    const configured = this.parseSmsUnlockCodes([...saved.codes, ...envCodes]);
+    const checkedAt = new Date().toISOString();
+    if (configured.length === 0) {
+      return {
+        serviceEnabled: true,
+        hasConfiguredCodes: false,
+        configuredCount: 0,
+        availableCount: 0,
+        availableCodes: [] as string[],
+        hasMeteredCode: false,
+        savedCodes: [] as Array<{
+          code: string;
+          masked: string;
+          isMetered: boolean;
+          valid: boolean | null;
+          canSubmit: boolean | null;
+          status?: string;
+        }>,
+        envCount: 0,
+        envAvailableCount: 0,
+        updatedAt: saved.updatedAt,
+        checkedAt,
+      };
+    }
+    const validation = await this.validateSmsUnlockCodes(configured);
+    const hasValidationError = Boolean(validation.error);
+    const savedCodes = saved.codes.map((code) => {
+      const info = validation.itemByCode.get(code);
+      return {
+        code,
+        masked: this.maskSmsUnlockCode(code),
+        isMetered: code.toUpperCase().startsWith("GUNLOCKBILL-"),
+        valid: hasValidationError ? null : Boolean(info?.valid),
+        canSubmit: hasValidationError ? null : Boolean(info?.canSubmit),
+        status: info?.status,
+      };
+    });
+    const envAvailableCount = envCodes.filter((c) => validation.itemByCode.get(c)?.canSubmit).length;
+    return {
+      serviceEnabled: validation.serviceEnabled,
+      hasConfiguredCodes: true,
+      configuredCount: configured.length,
+      availableCount: validation.usableItems.length,
+      availableCodes: validation.usableItems.map((i) => this.maskSmsUnlockCode(i.code)),
+      hasMeteredCode: validation.usableItems.some((i) => i.isMetered),
+      savedCodes,
+      envCount: envCodes.length,
+      envAvailableCount,
+      updatedAt: saved.updatedAt,
+      checkedAt,
+      ...(validation.error ? { error: validation.error } : {}),
+    };
+  }
+
+  async addSmsUnlockCodes(rawCodes: string[] | string) {
+    const incoming = this.parseSmsUnlockCodes(rawCodes);
+    if (incoming.length === 0) {
+      throw new BadRequestException("请输入至少一个有效的二验激活码");
+    }
+    const existing = this.readSavedSmsUnlockCodes().codes;
+    const merged = this.parseSmsUnlockCodes([...existing, ...incoming]);
+    const addedCount = merged.length - existing.length;
+    this.writeSavedSmsUnlockCodes(merged);
+    const status = await this.getSmsUnlockCodeStatus();
+    return { addedCount, ...status };
+  }
+
+  async deleteSmsUnlockCodes(options: { code?: string; codes?: string[]; clearAll?: boolean }) {
+    const existing = this.readSavedSmsUnlockCodes().codes;
+    let next: string[];
+    if (options.clearAll) {
+      next = [];
+    } else {
+      const toRemove = new Set(
+        this.parseSmsUnlockCodes([
+          ...(options.code ? [options.code] : []),
+          ...(options.codes ?? []),
+        ]),
+      );
+      if (toRemove.size === 0) {
+        throw new BadRequestException("请指定要删除的激活码");
+      }
+      next = existing.filter((c) => !toRemove.has(c));
+    }
+    const removedCount = existing.length - next.length;
+    this.writeSavedSmsUnlockCodes(next);
+    const status = await this.getSmsUnlockCodeStatus();
+    return { removedCount, ...status };
+  }
+
+  private readonly checking = new Set<string>();
+  private readonly delayedTierRechecked = new Map<string, number>();
+
+  private autoBusy = false;
+  private autoResumeAt = 0;
+
+  // Only consume explicit import/join events. Never scan the existing pool for stale results.
+  @Interval(5000)
+  async processAutoCheck() {
+    if (process.env.FAMILY_AUTO_CHECKS !== "true" || this.autoBusy ||
+        familyProbeQueue.busyCount >= 2 || Date.now() < this.autoResumeAt) return;
+    this.autoBusy = true;
+    try {
+      const pending = await this.prisma.agentAccount.findMany({
+        where: { archivedAt: null, autoCheckAt: { lte: new Date() }, banned: false, refreshToken: { not: null },
+          NOT: { refreshToken: "" } },
+        select: { id: true, autoCheckAt: true },
+        orderBy: { autoCheckAt: "asc" },
+      });
+      if (!pending.length || familyProbeQueue.busyCount >= 2) return;
+      const records = this.readVerificationStore();
+      const next = pending.find(({id}) => {
+        if (this.checking.has(id)) return false;
+        const v = records[id];
+        return v?.status !== "UNLOCKING" || Date.now() - Date.parse(v.checkedAt) >= 600000;
+      });
+      if (!next?.autoCheckAt) return;
+      const result = await this.checkVerificationStatus(next.id, next.autoCheckAt);
+      if (result?.stopBatch) this.autoResumeAt = Date.now() + 120000;
+    } catch {
+      this.logger.warn("子号自动检测未完成，请核对子号状态");
+    } finally {
+      this.autoBusy = false;
+    }
+  }
+
+  async checkVerificationStatus(id: string, dueAt?: Date) {
+    return familyProbeQueue.run("child:" + id, async () => {
+      this.checking.add(id);
+      try {
+        const acc = await this.prisma.agentAccount.findUnique({
+          where: { id },
+          select: { archivedAt: true, loginEmail: true, refreshToken: true, banned: true, health: true, updatedAt: true, autoCheckAt: true, autoCheckGroup: true },
+        });
+        if (!acc?.refreshToken?.trim() || acc.archivedAt || acc.banned)
+          throw new BadRequestException("子号未授权或已手动停用");
+        if (dueAt && await this.prisma.account.findFirst({
+          where: { loginEmail: { equals: acc.loginEmail, mode: "insensitive" } }, select: { id: true },
+        })) {
+          await this.prisma.agentAccount.updateMany({
+            where: { id, autoCheckAt: dueAt }, data: { autoCheckAt: null, autoCheckNote: "母号已跳过" },
+          });
+          return;
+        }
+        const previous = this.readVerificationStore()[id];
+        if (previous?.status === "UNLOCKING" && Date.now() - Date.parse(previous.checkedAt) < 600000)
+          throw new BadRequestException("该子号正在二验");
+        if (dueAt && acc.autoCheckAt?.getTime() !== dueAt.getTime()) return;
+        if (acc.autoCheckAt) {
+          const joined = !acc.autoCheckGroup || await this.prisma.familyMember.count({
+            where: { familyGroupId: acc.autoCheckGroup, status: "ACTIVE",
+              email: { equals: acc.loginEmail, mode: "insensitive" } },
+          });
+          // Consume before dispatch. When membership is still PENDING (!joined), clear autoCheckGroup too
+          // so the PostgreSQL roster trigger will re-arm autoCheckAt once status transitions PENDING -> ACTIVE.
+          const claim = await this.prisma.agentAccount.updateMany({
+            where: { id, updatedAt: acc.updatedAt, autoCheckAt: acc.autoCheckAt, banned: false },
+            data: {
+              autoCheckAt: null,
+              ...(joined ? {} : { autoCheckGroup: null }),
+              updatedAt: acc.updatedAt,
+              autoCheckNote: joined ? "检测中断时请手动重试" : null,
+            },
+          });
+          if (!claim.count) throw new BadRequestException("检测状态已变化");
+          if (dueAt && !joined) return;
+        }
+        const probe = await probeHealth(new URLSearchParams({
+          client_id: ANTIGRAVITY_OAUTH_CLIENT_ID,
+          client_secret: ANTIGRAVITY_OAUTH_CLIENT_SECRET,
+          grant_type: "refresh_token",
+          refresh_token: acc.refreshToken.trim(),
+        }).toString(), acc.loginEmail);
+        const prior = childHealth(acc.health);
+        if (probe.stopBatch || (prior?.blocked && !probe.health.blocked && probe.status !== "VERIFIED")) {
+          if (acc.autoCheckAt) await this.prisma.agentAccount.updateMany({
+            where: { id, autoCheckAt: null, updatedAt: acc.updatedAt },
+            data: { autoCheckNote: probe.reason || "本次未确认，保留原检测记录" },
+          });
+          return { ...probe, retained: true };
+        }
+
+        // One-shot 30s delayed recheck if newly joined into a real Ultra group and Google One propagation still transiently reports free-tier.
+        let delayedRecheckAt: Date | null = null;
+        if (probe.health.google === "OK" && probe.health.antigravity === "OK" && probe.health.paidTier === "free-tier") {
+          const activeMem = await this.prisma.familyMember.findFirst({
+            where: {
+              status: "ACTIVE",
+              email: { equals: acc.loginEmail, mode: "insensitive" },
+              familyGroup: { account: { archivedAt: null } },
+            },
+            select: {
+              familyGroupId: true,
+              familyGroup: { select: { account: { select: { subscriptionPlan: true, subscriptionStatus: true, health: true } } } },
+            },
+          });
+          const motherAcc = activeMem?.familyGroup?.account;
+          const motherPaidTier = childHealth(motherAcc?.health)?.paidTier;
+          const motherIsUltra =
+            motherAcc?.subscriptionStatus === "ACTIVE" &&
+            (Boolean(motherPaidTier && /ultra/i.test(motherPaidTier)) ||
+              (!motherPaidTier && Boolean(motherAcc?.subscriptionPlan && /ultra/i.test(motherAcc.subscriptionPlan))));
+          if (activeMem && motherIsUltra) {
+            const key = `${id}:${activeMem.familyGroupId}`;
+            const lastRecheck = this.delayedTierRechecked.get(key) ?? 0;
+            if (Date.now() - lastRecheck > 10 * 60_000) {
+              this.delayedTierRechecked.set(key, Date.now());
+              delayedRecheckAt = new Date(Date.now() + 30_000);
+            }
+          }
+        }
+
+        const updated = await this.prisma.agentAccount.updateMany({
+          where: { id, autoCheckAt: null, banned: false, loginEmail: acc.loginEmail, refreshToken: acc.refreshToken },
+          data: {
+            health: probe.health,
+            autoCheckAt: delayedRecheckAt,
+            autoCheckNote: delayedRecheckAt ? "刚入 Ultra 组暂显 free-tier，30 秒后自动复检" : null,
+          },
+        });
+        if (!updated.count) throw new BadRequestException("账号已更新，检测结果未保存");
+        const current = this.readVerificationStore()[id];
+        if (current?.status !== "UNLOCKING" || current.checkedAt === previous?.checkedAt)
+          this.writeVerificationRecord(id, {
+            status: probe.status, reason: probe.reason, projectId: probe.projectId,
+            checkedAt: probe.health.checkedAt, smsUnlockUsed: current?.smsUnlockUsed,
+          });
+        return { ...probe, retained: false, delayedRecheckScheduled: Boolean(delayedRecheckAt) };
+      } finally {
+        this.checking.delete(id);
+      }
+    });
+  }
+
+  async batchCheckVerification(opts?: { emails?: string[]; ids?: string[]; onlyInGroup?: boolean }) {
+    const emailSet = new Set((opts?.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean));
+    const idSet = new Set((opts?.ids ?? []).map((x) => x.trim()).filter(Boolean));
+    const [candidates, activeMembers] = await Promise.all([
+      this.prisma.agentAccount.findMany({
+        where: {
+          archivedAt: null,
+          banned: false,
+          refreshToken: { not: null },
+          NOT: { refreshToken: "" },
+        },
+        select: { id: true, loginEmail: true, refreshToken: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      opts?.onlyInGroup
+        ? this.prisma.familyMember.findMany({
+            where: { status: "ACTIVE", familyGroup: { account: { archivedAt: null } } },
+            select: { email: true },
+          })
+        : Promise.resolve([]),
+    ]);
+    const inGroupEmails = new Set(activeMembers.map((m) => m.email.trim().toLowerCase()));
+    const targets = candidates.filter((c) => {
+      if (!c.refreshToken?.trim()) return false;
+      if (opts?.onlyInGroup && !inGroupEmails.has(c.loginEmail.toLowerCase())) return false;
+      if (!emailSet.size && !idSet.size) return true;
+      return idSet.has(c.id) || emailSet.has(c.loginEmail.toLowerCase());
+    });
+
+    const results: Array<{
+      id: string;
+      email: string;
+      ok: boolean;
+      status?: string;
+      google?: string;
+      antigravity?: string;
+      paidTier?: string;
+      reason?: string;
+      error?: string;
+    }> = [];
+    await Promise.all(
+      targets.map(async (t) => {
+        try {
+          const r = await this.checkVerificationStatus(t.id);
+          results.push({
+            id: t.id,
+            email: t.loginEmail,
+            ok: Boolean(r && r.health.google === "OK" && r.health.antigravity === "OK"),
+            status: r?.status,
+            google: r?.health.google,
+            antigravity: r?.health.antigravity,
+            paidTier: r?.health.paidTier,
+            reason: r?.health.reason,
+          });
+        } catch (err) {
+          results.push({
+            id: t.id,
+            email: t.loginEmail,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }),
+    );
+    return { total: targets.length, results };
+  }
+
+  async archiveChildren(opts: {
+    emails?: string[];
+    ids?: string[];
+    match?: "ag-disabled" | "google-disabled" | "phone-after-totp" | "password-invalid" | "verify-stuck" | "reauth-failed";
+    reason?: string;
+    note?: string;
+    dryRun?: boolean;
+  }) {
+    const emailSet = new Set((opts.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean));
+    const idSet = new Set((opts.ids ?? []).map((x) => x.trim()).filter(Boolean));
+    const [candidates, activeMembers] = await Promise.all([
+      this.prisma.agentAccount.findMany({
+        where: { archivedAt: null },
+        orderBy: { createdAt: "desc" },
+      }),
+      this.prisma.familyMember.findMany({
+        where: { status: { in: ["ACTIVE", "PENDING"] }, familyGroup: { account: { archivedAt: null } } },
+        select: {
+          id: true,
+          email: true,
+          status: true,
+          familyGroupId: true,
+          familyGroup: { select: { accountId: true, account: { select: { loginEmail: true } } } },
+        },
+      }),
+    ]);
+    const taskIds = candidates.map((c) => c.lastTaskId).filter((x): x is string => Boolean(x));
+    const tasks = taskIds.length
+      ? await this.prisma.task.findMany({
+          where: { id: { in: taskIds } },
+          select: { id: true, type: true, status: true, lastErrorCode: true, lastErrorMessage: true },
+        })
+      : [];
+    const taskMap = new Map(tasks.map((t) => [t.id, t]));
+    const memberByChild = new Map<string, Array<{ memberId: string; status: string; groupId: string; motherEmail: string }>>();
+    for (const m of activeMembers) {
+      const k = m.email.trim().toLowerCase();
+      const arr = memberByChild.get(k) ?? [];
+      arr.push({
+        memberId: m.id,
+        status: m.status,
+        groupId: m.familyGroupId,
+        motherEmail: m.familyGroup?.account?.loginEmail ?? "",
+      });
+      memberByChild.set(k, arr);
+    }
+
+    const matched: Array<{
+      id: string;
+      email: string;
+      reason: string;
+      note: string;
+      activeMemberships: Array<{ memberId: string; status: string; groupId: string; motherEmail: string }>;
+    }> = [];
+
+    for (const c of candidates) {
+      const h = childHealth(c.health);
+      const t = c.lastTaskId ? taskMap.get(c.lastTaskId) : undefined;
+      const lastErr = `${t?.lastErrorCode ?? ""} ${t?.lastErrorMessage ?? ""}`;
+      let hit = false;
+      let inferredReason = opts.reason?.trim() || "MANUAL";
+      let inferredNote = opts.note?.trim() || "";
+
+      const isPhoneChallengeAfterTotp = /phone verification|PHONE_CHALLENGE|手机.*验证|短信验证/i.test(lastErr);
+      const isAgyVerifyStuck = h?.antigravity === "VERIFY" || /VALIDATION_REQUIRED|RESTRICTED_AGE/i.test(lastErr);
+      const isAuthTaskFailure =
+        t &&
+        ["OAUTH_AUTHORIZE", "ACCEPT_INVITE", "SYNC_FAMILY_GROUP"].includes(t.type) &&
+        ["FAILED_FINAL", "MANUAL_REVIEW"].includes(t.status);
+
+      if (emailSet.has(c.loginEmail.toLowerCase()) || idSet.has(c.id)) {
+        hit = true;
+        if (!opts.reason) {
+          if (h?.antigravity === "DISABLED" || c.banned) inferredReason = "AG_DISABLED";
+          else if (h?.google === "DISABLED") inferredReason = "GOOGLE_DISABLED";
+          else if (/password.*changed|wrong password|密码/i.test(lastErr)) inferredReason = "PASSWORD_INVALID";
+          else if (isPhoneChallengeAfterTotp) inferredReason = "PHONE_AFTER_TOTP";
+          else if (isAgyVerifyStuck) inferredReason = "VERIFY_REQUIRED";
+          else if (h?.google === "REAUTH") inferredReason = "REAUTH_FAILED";
+        }
+      } else if (opts.match === "ag-disabled" && (h?.antigravity === "DISABLED" || c.banned)) {
+        hit = true;
+        inferredReason = "AG_DISABLED";
+      } else if (opts.match === "google-disabled" && h?.google === "DISABLED") {
+        hit = true;
+        inferredReason = "GOOGLE_DISABLED";
+      } else if (opts.match === "password-invalid" && /password.*changed|wrong password|密码/i.test(lastErr)) {
+        hit = true;
+        inferredReason = "PASSWORD_INVALID";
+      } else if (opts.match === "phone-after-totp" && isPhoneChallengeAfterTotp) {
+        hit = true;
+        inferredReason = "PHONE_AFTER_TOTP";
+      } else if (opts.match === "verify-stuck" && isAgyVerifyStuck) {
+        hit = true;
+        inferredReason = "VERIFY_REQUIRED";
+      } else if (opts.match === "reauth-failed" && h?.google === "REAUTH" && isAuthTaskFailure) {
+        hit = true;
+        inferredReason = "REAUTH_FAILED";
+      }
+
+      if (!hit) continue;
+      if (!inferredNote) {
+        inferredNote = h?.reason || t?.lastErrorMessage?.slice(0, 160) || "";
+      }
+      matched.push({
+        id: c.id,
+        email: c.loginEmail,
+        reason: inferredReason,
+        note: inferredNote,
+        activeMemberships: memberByChild.get(c.loginEmail.toLowerCase()) ?? [],
+      });
+    }
+
+    if (opts.dryRun === true) {
+      return { dryRun: true, count: matched.length, targets: matched };
+    }
+
+    const now = new Date();
+    for (const m of matched) {
+      await this.prisma.agentAccount.update({
+        where: { id: m.id },
+        data: {
+          archivedAt: now,
+          archiveReason: m.reason,
+          archiveNote: m.note || null,
+        },
+      });
+    }
+    return { dryRun: false, count: matched.length, archived: matched };
+  }
+
+  async unarchiveChildren(opts: { emails?: string[]; ids?: string[]; dryRun?: boolean }) {
+    const emailSet = new Set((opts.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean));
+    const idSet = new Set((opts.ids ?? []).map((x) => x.trim()).filter(Boolean));
+    const rows = await this.prisma.agentAccount.findMany({
+      where: { archivedAt: { not: null } },
+      select: { id: true, loginEmail: true, archiveReason: true, archivedAt: true },
+    });
+    const matched = rows.filter((r) => idSet.has(r.id) || emailSet.has(r.loginEmail.toLowerCase()));
+    if (opts.dryRun === true) {
+      return { dryRun: true, count: matched.length, targets: matched };
+    }
+    if (matched.length) {
+      await this.prisma.agentAccount.updateMany({
+        where: { id: { in: matched.map((m) => m.id) } },
+        data: { archivedAt: null, archiveReason: null, archiveNote: null },
+      });
+    }
+    return { dryRun: false, count: matched.length, unarchived: matched.map((m) => m.loginEmail) };
+  }
+
+  async batchSmsUnlock(ids: string[], rawCodes?: string[] | string) {
+    const accounts = await this.prisma.agentAccount.findMany({
+      where: { archivedAt: null, id: { in: ids }, banned: false },
+      select: {
+        id: true,
+        loginEmail: true,
+        loginPassword: true,
+        totpSecret: true,
+        refreshToken: true,
+      },
+    });
+    if (accounts.length === 0) {
+      throw new BadRequestException("未找到可二验的子号");
+    }
+
+    const inputCodes = this.parseSmsUnlockCodes(rawCodes);
+    const savedCodes = this.readSavedSmsUnlockCodes().codes;
+    const envCodes = this.parseSmsUnlockCodes(process.env.SMS_UNLOCK_CODES);
+    const allCodes = this.parseSmsUnlockCodes([...inputCodes, ...savedCodes, ...envCodes]);
+    if (allCodes.length === 0) {
+      throw new BadRequestException("未配置二验激活码，请先在「二验码管理」中添加激活码");
+    }
+
+    const validation = await this.validateSmsUnlockCodes(allCodes);
+    if (!validation.serviceEnabled) {
+      throw new BadRequestException(validation.error || "二验服务当前不可用");
+    }
+    if (validation.usableItems.length === 0) {
+      throw new BadRequestException("没有可用的二验激活码（已用完或无效），请输入新的激活码");
+    }
+
+    const metered = validation.usableItems.find((i) => i.isMetered);
+    const singleUseQueue = validation.usableItems.filter((i) => !i.isMetered).map((i) => i.code);
+    const pollTimeoutMs = Math.max((validation.pollTimeoutSec ?? 180) * 1000 + 120_000, 300_000);
+
+    const submitted: Array<{ id: string; email: string; code: string }> = [];
+    const skipped: Array<{ id: string; email: string; reason: string }> = [];
+
+    for (const acc of accounts) {
+      if (!acc.loginPassword?.trim()) {
+        skipped.push({ id: acc.id, email: acc.loginEmail, reason: "缺少登录密码" });
+        continue;
+      }
+      const code = singleUseQueue.shift() ?? metered?.code;
+      if (!code) {
+        skipped.push({ id: acc.id, email: acc.loginEmail, reason: "可用激活码数量不足" });
+        continue;
+      }
+
+      this.writeVerificationRecord(acc.id, {
+        status: "UNLOCKING",
+        checkedAt: new Date().toISOString(),
+        reason: `正在过二验 (${this.maskSmsUnlockCode(code)})`,
+      });
+
+      submitted.push({ id: acc.id, email: acc.loginEmail, code: this.maskSmsUnlockCode(code) });
+
+      void this.runSmsUnlockForAccount(acc, code, pollTimeoutMs).catch((err) => {
+        this.logger.warn(`[batchSmsUnlock] ${acc.loginEmail} unexpected error: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+
+    return {
+      submitted: submitted.length,
+      skipped: skipped.length,
+      availableCodeCount: validation.usableItems.length,
+      submittedAccounts: submitted,
+      skippedAccounts: skipped,
+    };
+  }
+
+  private async runSmsUnlockForAccount(
+    acc: {
+      id: string;
+      loginEmail: string;
+      loginPassword: string;
+      totpSecret: string | null;
+      refreshToken: string | null;
+    },
+    code: string,
+    pollTimeoutMs: number,
+  ) {
+    const baseUrl = this.getSmsUnlockBaseUrl();
+    const accountLine = acc.totpSecret?.trim()
+      ? `${acc.loginEmail.trim()}----${acc.loginPassword.trim()}----${acc.totpSecret.trim()}`
+      : `${acc.loginEmail.trim()}----${acc.loginPassword.trim()}`;
+
+    const smsProxyUrl = isLocalUrl(baseUrl)
+      ? undefined
+      : familyProxyUrl(process.env, await resolveServerAccountProxySession(acc.loginEmail));
+    let jobToken = "";
+    try {
+      const submitRes = await proxyAwareFetch(smsProxyUrl, `${baseUrl}/api/sms-unlock/submit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, accountLine }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const data = (await submitRes.json().catch(() => ({}))) as {
+        job?: { jobToken?: string; status?: string };
+        jobs?: Array<{ jobToken?: string; status?: string }>;
+        error?: string;
+      };
+      if (!submitRes.ok) {
+        throw new Error(data.error || `HTTP ${submitRes.status}`);
+      }
+      const job = data.job ?? data.jobs?.[0];
+      jobToken = job?.jobToken || "";
+      if (!jobToken) {
+        throw new Error(data.error || "Missing jobToken");
+      }
+      this.logger.log(`[batchSmsUnlock] Submitted ${acc.loginEmail} jobToken=${jobToken}`);
+    } catch (err) {
+      const reason = `提交二验失败: ${err instanceof Error ? err.message : String(err)}`;
+      this.writeVerificationRecord(acc.id, {
+        status: "NEEDS_VERIFICATION",
+        checkedAt: new Date().toISOString(),
+        reason,
+      });
+      return;
+    }
+
+    const deadline = Date.now() + pollTimeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 4_000));
+      try {
+        const res = await proxyAwareFetch(smsProxyUrl, `${baseUrl}/api/sms-unlock/status?token=${encodeURIComponent(jobToken)}`, {
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json().catch(() => ({}))) as {
+          job?: { status?: string; error?: string; failReason?: string; detail?: string; message?: string };
+          jobs?: Array<{ status?: string; error?: string; failReason?: string; detail?: string; message?: string }>;
+        };
+        const job = data.job ?? data.jobs?.[0];
+        if (!job) continue;
+
+        if (job.status === "succeeded") {
+          this.logger.log(`[batchSmsUnlock] ✅ ${acc.loginEmail} unlocked (job=${jobToken})`);
+          this.writeVerificationRecord(acc.id, {
+            status: "CHECK_FAILED",
+            reason: "二验流程已完成，请手动检测子号确认结果",
+            checkedAt: new Date().toISOString(),
+            smsUnlockUsed: true,
+            smsUnlockJobToken: jobToken,
+          });
+          return;
+        }
+
+        if (job.status === "failed") {
+          const reason = job.error || job.failReason || job.detail || job.message || "二验失败";
+          this.logger.warn(`[batchSmsUnlock] ❌ ${acc.loginEmail} failed: ${reason}`);
+          this.writeVerificationRecord(acc.id, {
+            status: "NEEDS_VERIFICATION",
+            checkedAt: new Date().toISOString(),
+            reason,
+            smsUnlockJobToken: jobToken,
+          });
+          return;
+        }
+      } catch { /* retry poll */ }
+    }
+
+    this.writeVerificationRecord(acc.id, {
+      status: "CHECK_FAILED",
+      checkedAt: new Date().toISOString(),
+      reason: "二验轮询超时，请点击「检查是否需要二验」确认最终结果",
+      smsUnlockJobToken: jobToken,
+    });
+  }
+
+  private async resolveMotherEmailsByChild(): Promise<Map<string, string>> {
+    const memberships = await this.prisma.familyMember.findMany({
+      where: { status: { in: ["ACTIVE", "PENDING"] } },
+      select: {
+        email: true,
+        status: true,
+        familyGroup: { select: { account: { select: { loginEmail: true } } } },
+      },
+      orderBy: { updatedAt: "desc" },
+    });
+    const map = new Map<string, string>();
+    // Prefer ACTIVE memberships first
+    for (const m of memberships) {
+      if (m.status !== "ACTIVE") continue;
+      const key = m.email.trim().toLowerCase();
+      const mother = m.familyGroup?.account?.loginEmail?.trim();
+      if (key && mother && !map.has(key)) map.set(key, mother);
+    }
+    for (const m of memberships) {
+      const key = m.email.trim().toLowerCase();
+      const mother = m.familyGroup?.account?.loginEmail?.trim();
+      if (key && mother && !map.has(key)) map.set(key, mother);
+    }
+    return map;
+  }
+
+  async getRefreshToken(id: string) {
+    const account = await this.prisma.agentAccount.findUnique({
+      where: { id, archivedAt: null },
+      select: { loginEmail: true, refreshToken: true },
+    });
+    if (!account) throw new NotFoundException("子号不存在");
+    if (!account.refreshToken?.trim()) {
+      throw new BadRequestException("该子号还没有保存 RT");
+    }
+    const motherMap = await this.resolveMotherEmailsByChild();
+    const motherEmail = motherMap.get(account.loginEmail.trim().toLowerCase()) ?? null;
+    return {
+      email: account.loginEmail,
+      motherEmail,
+      refreshToken: account.refreshToken.trim(),
+    };
+  }
+
+  async exportRefreshTokens(ids: unknown) {
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id.trim())) {
+      throw new BadRequestException("请先勾选要导出的子号");
+    }
+    const selected = [...new Set<string>(ids)];
+    const [accounts, motherMap] = await Promise.all([
+      this.prisma.agentAccount.findMany({
+        where: { archivedAt: null, id: { in: selected }, banned: false, refreshToken: { not: null } },
+        select: { loginEmail: true, refreshToken: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      this.resolveMotherEmailsByChild(),
+    ]);
+    return accounts
+      .filter((a) => Boolean(a.refreshToken?.trim()))
+      .map((a) => ({
+        email: a.loginEmail,
+        mother_email: motherMap.get(a.loginEmail.trim().toLowerCase()) ?? null,
+        refresh_token: a.refreshToken!.trim(),
+      }));
+  }
+
+  async exportScopedRefreshTokens(scope: "in_group" | "all_unarchived" = "in_group") {
+    const [accounts, activeMembers] = await Promise.all([
+      this.prisma.agentAccount.findMany({
+        where: { archivedAt: null, banned: false, refreshToken: { not: null } },
+        select: { loginEmail: true, refreshToken: true, health: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      this.prisma.familyMember.findMany({
+        where: { status: "ACTIVE", familyGroup: { account: { archivedAt: null } } },
+        select: {
+          email: true,
+          familyGroup: { select: { account: { select: { loginEmail: true } } } },
+        },
+        orderBy: { updatedAt: "desc" },
+      }),
+    ]);
+    const activeMotherByChild = new Map<string, string>();
+    for (const m of activeMembers) {
+      const k = m.email.trim().toLowerCase();
+      const mother = m.familyGroup?.account?.loginEmail?.trim();
+      if (k && mother && !activeMotherByChild.has(k)) {
+        activeMotherByChild.set(k, mother);
+      }
+    }
+    return accounts
+      .filter((a) => {
+        if (!a.refreshToken?.trim()) return false;
+        const h = childHealth(a.health);
+        if (h?.blocked) return false;
+        if (scope === "in_group") {
+          return activeMotherByChild.has(a.loginEmail.trim().toLowerCase());
+        }
+        return true;
+      })
+      .map((a) => ({
+        email: a.loginEmail,
+        mother_email: activeMotherByChild.get(a.loginEmail.trim().toLowerCase()) ?? null,
+        level: childHealth(a.health)?.paidTier ?? null,
+        agStatus: childHealth(a.health)?.antigravity ?? null,
+        refresh_token: a.refreshToken!.trim(),
+      }));
+  }
+
+  async childBatch(ids:string[],groupId:string,move:boolean,revision?:string){
+    const chosen=groupId.split(",").filter(Boolean);
+    if(!chosen.length||ids.length!==new Set(ids).size)throw new BadRequestException("请选择目标组并移除重复子号");
+    const options=(await this.getMotherOptions()).filter(g=>chosen.includes(g.groupId)).sort((a,b)=>chosen.indexOf(a.groupId)-chosen.indexOf(b.groupId));
+    const roster=await this.memberships();
+    const rows=await this.prisma.agentAccount.findMany({where:{id:{in:ids}},orderBy:{id:"asc"},select:{id:true,loginEmail:true,motherGroupId:true,pool:true}});
+    if(rows.length!==ids.length)throw new BadRequestException("子号名单已变化");
+    const children=rows.map(c=>{
+      const row=roster.find(x=>x.id===c.id);
+      const from=row?.memberships[0]?.familyGroup;
+      if(!row||row.banned||row.health?.blocked||row.isMother||row.joinState||!row.hasPassword||
+        (move?(row.memberships.length!==1||row.memberships[0].status!=="ACTIVE"||!from||c.motherGroupId!==from.id):row.memberships.length>0))
+        throw new BadRequestException(c.loginEmail+" 身份、原组或登录状态不符合要求，请先核对");
+      return {...c,oldMother:from?.account.loginEmail};
+    });
+    const assignments=allocateSeats(children,options);
+    const preview={children:assignments,mother:options.filter(o=>assignments.some(a=>a.groupId===o.groupId)).map(o=>o.accountEmail).join("、"),move};
+    const digest=createHash("sha256").update(JSON.stringify(preview)).digest("hex");
+    if(revision===undefined)return {...preview,revision:digest};
+    if(revision!==digest)throw new BadRequestException("名单或分配结果已变化，请重新预览");
+    const batch=await this.prisma.$transaction(async tx=>{
+      // Lock targets in deterministic order. If any reservation fails no child leaves.
+      for(const id of [...new Set(assignments.map(a=>a.groupId))].sort()){
+        await tx.$queryRaw`SELECT id FROM "FamilyGroup" WHERE id=${id} FOR UPDATE`;
+        const group=await tx.familyGroup.findFirst({where:{...manualFamilyWhere,id},include:{account:true}});
+        const list=assignments.filter(a=>a.groupId===id);
+        if(!group?.account.loginPassword||group.availableSlots<list.length||group.account.loginEmail!==list[0].mother)
+          throw new BadRequestException("目标组可用空位或登录状态已变化");
+      }
+      const batch=await tx.operationBatch.create({data:{title:move?"批量迁移子号":"批量加入家庭组"}});
+      const jobs=[];
+      for(const a of assignments){
+        const action=move?"agent-migrate":"family-join";
+        const task=await tx.task.create({data:{
+          batchId:batch.id,stage:"check",seatEmail:a.loginEmail,type:move?"AGENT_MIGRATE":"ACCEPT_INVITE",source:"console-family",
+          familyGroupId:a.groupId,accountId:a.accountId,operationKey:"child-"+a.id,
+          payload:JSON.stringify({action,email:a.mother,childEmail:a.loginEmail,childAccountId:a.id,
+            oldGroupId:a.motherGroupId,oldMotherEmail:a.oldMother,newMotherEmail:a.mother,newGroupId:a.groupId})}});
+        await tx.agentAccount.update({where:{id:a.id,loginEmail:a.loginEmail,banned:false,motherGroupId:a.motherGroupId},data:{lastTaskId:task.id}});
+        jobs.push({action,taskId:task.id,accountId:a.accountId});
+      }
+      return {id:batch.id,jobs};
+    },{timeout:30000}).catch(e=>{if(e.code==="P2002"||e.code==="P2025")throw new BadRequestException("子号已有任务或归属变化，请重新预览");throw e;});
+    let waiting=0;
+    for(const job of batch.jobs)await this.automationQueue.add(job.action,job,{...JOB_DEFAULTS,jobId:"automation-"+job.taskId,attempts:1}).catch(()=>waiting++);
+    return {batchId:batch.id,total:children.length,failed:[],waiting};
+  }
+
+  async resolveJoin(id: string, groupId: string) {
+    if (typeof groupId !== "string" || !groupId.trim()) throw new BadRequestException("请选择家庭组");
+    const row = (await this.memberships()).find(child => child.id === id);
+    if (!row || row.banned || row.health?.blocked || row.isMother) throw new BadRequestException("请检查子号状态或母号身份");
+    if (row.joinState) throw new BadRequestException("已有进组任务，请先确认同步结果");
+    if (row.memberships.length) throw new BadRequestException("子号已有成员或邀请记录，请先对齐状态");
+    const group = await this.prisma.familyGroup.findFirst({
+      where: { ...manualFamilyWhere, id: groupId }, include: { account: true },
+    });
+    const agent = await this.prisma.agentAccount.findUnique({ where: { id } });
+    if (!group?.account.loginPassword || !agent?.loginPassword || agent.loginEmail !== row.loginEmail)
+      throw new BadRequestException("家庭组没有可用空位或账号缺少登录信息");
+    return {
+      familyTarget: { accountId: group.accountId, familyGroupId: group.id, childId: id },
+      mother: { email: group.account.loginEmail, password: group.account.loginPassword, totpSecret: group.account.totpSecret ?? undefined },
+      child: { email: agent.loginEmail, password: agent.loginPassword, totpSecret: agent.totpSecret ?? undefined, recoveryEmail: agent.recoveryEmail ?? undefined },
+    };
+  }
+
   async getMotherOptions() {
-    // Get all active family groups with their mother accounts
+    // Only offer groups that can accept another child.
     const groups = await this.prisma.familyGroup.findMany({
-      where: { status: "ACTIVE" },
+      where: manualFamilyWhere,
       include: {
         account: {
           select: {
@@ -774,9 +1988,14 @@ export class AgentAccountService {
             status: true,
             subscriptionExpiresAt: true,
             subscriptionStatus: true,
+            subscriptionPlan: true,
+            health: true,
           },
         },
-        _count: { select: { members: true } },
+        members: {
+          where: { status: { in: ["ACTIVE", "PENDING"] } },
+          select: { email: true, role: true, status: true },
+        },
       },
       orderBy: { availableSlots: "desc" },
     });
@@ -797,20 +2016,52 @@ export class AgentAccountService {
     });
     const pendingCountMap = new Map(pendingCounts.map(c => [c.familyGroupId!, c._count]));
 
-    return groups.map(g => ({
-      groupId: g.id,
-      groupName: g.groupName,
-      accountId: g.account.id,
-      accountName: g.account.name,
-      accountEmail: g.account.loginEmail,
-      accountStatus: g.account.status,
-      subscriptionExpiresAt: g.account.subscriptionExpiresAt,
-      subscriptionStatus: g.account.subscriptionStatus,
-      memberCount: g._count.members,
-      availableSlots: g.availableSlots,
-      poolChildCount: agentCountMap.get(g.id) ?? 0,       // 已上号号池中关联到此母号的子号数
-      pendingChildCount: pendingCountMap.get(g.id) ?? 0,  // 未上号中已进此组的子号数
-    }));
+    const ultraRank = (acc: { subscriptionPlan?: string | null; health?: unknown }) => {
+      const h = childHealth(acc.health);
+      if (h?.blocked) return -1;
+      if (h?.paidTier) {
+        if (/ultra/i.test(h.paidTier)) return 2;
+        if (h.paidTier === "free-tier") return 0;
+      }
+      return acc.subscriptionPlan && /ultra/i.test(acc.subscriptionPlan) ? 1 : 0;
+    };
+    const childCount = (g: (typeof groups)[number]) => {
+      const ownerLower = g.account.loginEmail.toLowerCase();
+      return g.members.filter(
+        (m) => m.email.toLowerCase() !== ownerLower && !/manager|owner|管理员|管理員/i.test(m.role),
+      ).length;
+    };
+
+    groups.sort((a, b) => {
+      const ultraDiff = ultraRank(b.account) - ultraRank(a.account);
+      if (ultraDiff !== 0) return ultraDiff;
+      const childDiff = childCount(a) - childCount(b); // Empty (0 children) groups first!
+      if (childDiff !== 0) return childDiff;
+      return b.availableSlots - a.availableSlots;
+    });
+
+    return groups.map(g => {
+      const h = childHealth(g.account.health);
+      return {
+        groupId: g.id,
+        groupName: g.groupName,
+        accountId: g.account.id,
+        accountName: g.account.name,
+        accountEmail: g.account.loginEmail,
+        accountStatus: g.account.status,
+        subscriptionExpiresAt: g.account.subscriptionExpiresAt,
+        subscriptionStatus: g.account.subscriptionStatus,
+        subscriptionPlan: g.account.subscriptionPlan,
+        paidTier: h?.paidTier ?? null,
+        agStatus: h?.antigravity ?? null,
+        activeChildCount: childCount(g),
+        occupiedCount: childCount(g),
+        memberCount: g.memberCount,
+        availableSlots: g.availableSlots,
+        poolChildCount: agentCountMap.get(g.id) ?? 0,       // 已上号号池中关联到此母号的子号数
+        pendingChildCount: pendingCountMap.get(g.id) ?? 0,  // 未上号中已进此组的子号数
+      };
+    });
   }
 
   /**
@@ -818,7 +2069,11 @@ export class AgentAccountService {
    * Serial flow: remove old → invite new → new accept-invite
    * Creates a compound task that chains the operations.
    */
-  async replaceInPool(oldId: string, newId: string) {
+  async replaceInPool(
+    oldId: string,
+    newId: string,
+    opts?: { disableSmsUnlock?: boolean; skipRtCapture?: boolean },
+  ) {
     const oldAcc = await this.prisma.agentAccount.findUnique({ where: { id: oldId } });
     if (!oldAcc) throw new NotFoundException("旧子号不存在");
     if (oldAcc.pool === "pending") throw new BadRequestException("旧子号不在已上号池");
@@ -826,6 +2081,7 @@ export class AgentAccountService {
 
     const newAcc = await this.prisma.agentAccount.findUnique({ where: { id: newId } });
     if (!newAcc) throw new NotFoundException("新子号不存在");
+    if (newAcc.archivedAt || newAcc.banned || childHealth(newAcc.health)?.blocked) throw new BadRequestException("新子号已停用或身份异常");
     if (newAcc.pool !== "pending") throw new BadRequestException("新子号不在未上号池");
 
     // Get mother account info
@@ -838,7 +2094,7 @@ export class AgentAccountService {
     // Create a compound task
     const task = await this.prisma.task.create({
       data: {
-        type: "AGENT_REPLACE" as any,
+        type:"AGENT_REPLACE",stage:"check",seatEmail:newAcc.loginEmail,replacesEmail:oldAcc.loginEmail, familyGroupId:group.id,accountId:group.accountId,operationKey:"child-"+newId,
         status: "PENDING",
         source: "agent-account",
         payload: JSON.stringify({
@@ -851,45 +2107,15 @@ export class AgentAccountService {
           motherAccountId: group.accountId,
           motherEmail: group.account.loginEmail,
           targetPool: oldAcc.pool,
-          newCredentials: {
-            email: newAcc.loginEmail,
-            password: newAcc.loginPassword,
-            totpSecret: newAcc.totpSecret,
-          },
-          motherCredentials: {
-            email: group.account.loginEmail,
-            password: group.account.loginPassword,
-            totpSecret: group.account.totpSecret,
-          },
+          ...(opts?.disableSmsUnlock === true ? { disableSmsUnlock: true } : {}),
+          ...(opts?.skipRtCapture === true ? { skipRtCapture: true } : {}),
         }),
       },
     });
 
     // Queue as automation job
-    await this.automationQueue.add("agent-replace", {
-      action: "agent-replace",
-      taskId: task.id,
-      oldEmail: oldAcc.loginEmail,
-      newEmail: newAcc.loginEmail,
-      oldAccountId: oldId,
-      newAccountId: newId,
-      groupId: group.id,
-      motherAccountId: group.accountId,
-      targetPool: oldAcc.pool,
-      newCredentials: {
-        email: newAcc.loginEmail,
-        password: newAcc.loginPassword,
-        totpSecret: newAcc.totpSecret ?? undefined,
-      },
-      motherCredentials: {
-        email: group.account.loginEmail,
-        password: group.account.loginPassword,
-        totpSecret: group.account.totpSecret ?? undefined,
-      },
-    }, {
-      ...JOB_DEFAULTS,
-      jobId: `automation-${task.id}`,
-    });
+    await this.automationQueue.add("agent-replace",{taskId:task.id,action:"agent-replace",accountId:task.accountId},
+      {...JOB_DEFAULTS,jobId:"automation-"+task.id,attempts:1}).catch(()=>undefined);
 
     return {
       taskId: task.id,
@@ -903,9 +2129,15 @@ export class AgentAccountService {
    * Migrate: move a child account from its current mother to a new one.
    * Serial flow: remove from old group → invite by new mother → accept-invite
    */
-  async migrateToMother(childId: string, newGroupId: string) {
+  async migrateToMother(
+    childId: string,
+    newGroupId: string,
+    batchId?: string,
+    opts?: { disableSmsUnlock?: boolean; skipRtCapture?: boolean },
+  ) {
     const child = await this.prisma.agentAccount.findUnique({ where: { id: childId } });
     if (!child) throw new NotFoundException("子号不存在");
+    if (child.archivedAt || child.banned || childHealth(child.health)?.blocked) throw new BadRequestException("子号已停用或身份异常");
     if (child.pool === "pending") throw new BadRequestException("未上号子号不能迁移");
     if (!child.motherGroupId) throw new BadRequestException("子号没有关联家庭组");
     if (child.motherGroupId === newGroupId) throw new BadRequestException("目标母号与当前相同");
@@ -922,12 +2154,15 @@ export class AgentAccountService {
       where: { id: newGroupId },
       include: { account: true },
     });
-    if (!newGroup) throw new BadRequestException("目标家庭组不存在");
+    if (!newGroup || !await this.prisma.familyGroup.findFirst({where:{...manualFamilyWhere,id:newGroupId}}))
+      throw new BadRequestException("目标家庭组不可用或已满");
+    if (!await this.prisma.familyMember.findFirst({where:{familyGroupId:oldGroup.id,email:child.loginEmail,status:"ACTIVE"}}))
+      throw new BadRequestException("原组成员身份未确认，请先同步");
 
     // Create compound task
     const task = await this.prisma.task.create({
       data: {
-        type: "AGENT_MIGRATE" as any,
+        type:"AGENT_MIGRATE",seatEmail:child.loginEmail,stage:"check",batchId,familyGroupId:newGroup.id,accountId:newGroup.accountId,operationKey:"child-"+childId,
         status: "PENDING",
         source: "agent-account",
         payload: JSON.stringify({
@@ -938,51 +2173,14 @@ export class AgentAccountService {
           oldMotherEmail: oldGroup.account.loginEmail,
           newGroupId: newGroup.id,
           newMotherEmail: newGroup.account.loginEmail,
-          childCredentials: {
-            email: child.loginEmail,
-            password: child.loginPassword,
-            totpSecret: child.totpSecret,
-          },
-          oldMotherCredentials: {
-            email: oldGroup.account.loginEmail,
-            password: oldGroup.account.loginPassword,
-            totpSecret: oldGroup.account.totpSecret,
-          },
-          newMotherCredentials: {
-            email: newGroup.account.loginEmail,
-            password: newGroup.account.loginPassword,
-            totpSecret: newGroup.account.totpSecret,
-          },
+          ...(opts?.disableSmsUnlock === true ? { disableSmsUnlock: true } : {}),
+          ...(opts?.skipRtCapture === true ? { skipRtCapture: true } : {}),
         }),
       },
     });
 
-    await this.automationQueue.add("agent-migrate", {
-      action: "agent-migrate",
-      taskId: task.id,
-      childEmail: child.loginEmail,
-      childAccountId: childId,
-      oldGroupId: oldGroup.id,
-      newGroupId: newGroup.id,
-      childCredentials: {
-        email: child.loginEmail,
-        password: child.loginPassword,
-        totpSecret: child.totpSecret ?? undefined,
-      },
-      oldMotherCredentials: {
-        email: oldGroup.account.loginEmail,
-        password: oldGroup.account.loginPassword,
-        totpSecret: oldGroup.account.totpSecret ?? undefined,
-      },
-      newMotherCredentials: {
-        email: newGroup.account.loginEmail,
-        password: newGroup.account.loginPassword,
-        totpSecret: newGroup.account.totpSecret ?? undefined,
-      },
-    }, {
-      ...JOB_DEFAULTS,
-      jobId: `automation-${task.id}`,
-    });
+    await this.automationQueue.add("agent-migrate",{taskId:task.id,action:"agent-migrate",accountId:task.accountId},
+      {...JOB_DEFAULTS,jobId:"automation-"+task.id,attempts:1}).catch(()=>undefined);
 
     return {
       taskId: task.id,
@@ -1048,9 +2246,13 @@ export class AgentAccountService {
       // Discover projectId via Google API
       let projectId = "";
       try {
-        // Agent accounts carry no per-account exit proxy (no proxyUrl field), so
-        // discovery egresses direct — best-effort, consistent with "no proxy → direct".
-        projectId = await this.discoverProjectId(acc.refreshToken);
+        const proxySession = await resolveServerAccountProxySession(acc.loginEmail);
+        projectId = await this.discoverProjectId(
+          acc.refreshToken,
+          undefined,
+          undefined,
+          familyProxyUrl(process.env, proxySession),
+        );
         if (projectId) {
           this.logger.log(`[uploadToRosetta] ${acc.loginEmail} projectId=${projectId}`);
         } else {
@@ -1146,7 +2348,7 @@ export class AgentAccountService {
     refreshToken: string,
     clientId = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
     clientSecret = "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",
-    proxyUrl?: string,
+    proxyUrl = familyProxyUrl(process.env),
   ): Promise<string> {
 
     // 1. Exchange refreshToken for access_token (through the account's exit proxy

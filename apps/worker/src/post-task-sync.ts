@@ -27,17 +27,6 @@ import { scrapeMembersFromPage, dedupeAndUpdateGroupCounts } from "./processors/
 const GOOGLE_FAMILY_URL = "https://myaccount.google.com/family/details?hl=en";
 
 /**
- * Context hints from the calling processor.
- * Helps reconciliation correctly link gaiaOnly members that were just invited.
- */
-export interface PostTaskSyncHints {
-  /** Email of the member that was just invited — gaiaOnly members should prefer this. */
-  justInvitedEmail?: string;
-  /** If true, reconcileMembers will NOT create @gaia.unknown placeholder records (Tier 4). */
-  skipPlaceholders?: boolean;
-}
-
-/**
  * @returns true if sync succeeded, false if it failed (non-fatal).
  */
 export async function postTaskSync(
@@ -46,7 +35,6 @@ export async function postTaskSync(
   familyGroupId: string,
   adminEmail: string,
   logger: TaskLogger,
-  hints?: PostTaskSyncHints
 ): Promise<boolean> {
   try {
     await logger.log("INFO", "[post-task-sync] Starting post-task family sync...");
@@ -57,12 +45,15 @@ export async function postTaskSync(
     }
     await page.waitForTimeout(500);
 
+    await page.locator('a[href*="family/invitemembers"], a[href*="family/member/"]').first()
+      .waitFor({state:"visible",timeout:10000});
     // Scrape current state
     const { members, availableSlots } = await scrapeMembersFromPage(page, adminEmail.trim().toLowerCase());
+    if(members.some(m=>!m.email))throw Error("存在无法核验邮箱的成员，保留上次名单");
     await logger.log("INFO", `[post-task-sync] Scraped ${members.length} members, ${availableSlots} available slots`);
 
     // Deduplicate, reconcile, compute slots, and update FamilyGroup — all in one shared call
-    await dedupeAndUpdateGroupCounts(prisma, familyGroupId, members, availableSlots, logger, { hints });
+    await dedupeAndUpdateGroupCounts(prisma, familyGroupId, members, availableSlots, logger);
 
     await logger.log("INFO", "[post-task-sync] Complete");
     return true;

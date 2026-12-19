@@ -10,6 +10,8 @@ import type { SessionUser } from "@/lib/console/types";
 type ConsoleContextValue = {
   user: SessionUser;
   stats: any;
+  rosterEmptyCount?: number;
+  setRosterEmptyCount: (count: number | undefined) => void;
   refreshStats: () => Promise<void>;
   runAction: (action: () => Promise<unknown>) => Promise<boolean>;
   handleLogout: () => Promise<void>;
@@ -49,6 +51,7 @@ export function ConsoleProvider({
 }) {
   const router = useRouter();
   const [user] = useState(initialUser);
+  const [rosterEmptyCount, setRosterEmptyCount] = useState<number>();
   const [stats, setStats] = useState<any>(initialStats);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
@@ -99,7 +102,7 @@ export function ConsoleProvider({
 
   return (
     <ConsoleContext.Provider
-      value={{ user, stats, refreshStats, runAction, handleLogout, isRefreshing }}
+      value={{ user, stats, rosterEmptyCount, setRosterEmptyCount, refreshStats, runAction, handleLogout, isRefreshing }}
     >
       {children}
     </ConsoleContext.Provider>

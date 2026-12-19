@@ -1,3 +1,4 @@
+import { familyProxyUrl } from "@gfa/shared";
 /**
  * AutomationService — creates Task records and enqueues BullMQ jobs
  * for browser automation (OAuth, accept-invite).
@@ -15,6 +16,7 @@ import {
 import { InjectQueue } from "@nestjs/bullmq";
 import { Queue } from "bullmq";
 import { PrismaService } from "../../shared/prisma/prisma.service";
+import { proxyAwareFetch } from "../../leasing/lease-core/egress";
 import {
   QUEUE_NAMES,
   TASK_TYPES,
@@ -37,9 +39,16 @@ interface AccountCredentials {
 }
 
 interface AutomationOptions {
+  batchId?:string;
+  accountId?: string;
+  motherEmail?: string;
+  accountRole?: "mother" | "child";
+  familyTarget?: { accountId: string; familyGroupId: string; childId: string };
   profileId?: string;
   keepBrowserOpenOnChallenge?: boolean;
   source?: string;
+  disableSmsUnlock?: boolean;
+  skipRtCapture?: boolean;
 }
 
 type RepairPhoneInput = Omit<PhoneInfo, "countryCode"> & {
@@ -97,6 +106,7 @@ export class AutomationService {
     const existing = activeTasks.find((t) => {
       try {
         const p = JSON.parse(t.payload);
+        if (options?.familyTarget && t.familyGroupId !== options.familyTarget.familyGroupId) return false;
         return p.email === credentials.email && (!childCredentials?.email || p.childEmail === childCredentials.email);
       } catch {
         return false;
@@ -104,6 +114,27 @@ export class AutomationService {
     });
 
     if (existing) {
+      if (options?.disableSmsUnlock === true) {
+        let ep: Record<string, any> = {};
+        try {
+          ep = JSON.parse(existing.payload || "{}") || {};
+        } catch {
+          ep = {};
+        }
+        if (ep.disableSmsUnlock !== true) {
+          const merged = await this.prisma.task.updateMany({
+            where: { id: existing.id, status: "PENDING" },
+            data: { payload: JSON.stringify({ ...ep, disableSmsUnlock: true }) },
+          });
+          if (!merged.count) {
+            throw new BadRequestException("该账号已有未禁用二验码的任务正在执行，为保护二验码余量已拒绝合并");
+          }
+          const waitingJob = await this.automationQueue.getJob(`automation-${existing.id}`).catch(() => null);
+          if (waitingJob) {
+            await waitingJob.updateData({ ...waitingJob.data, disableSmsUnlock: true }).catch(() => {});
+          }
+        }
+      }
       // Return the existing task — client can continue polling it
       return {
         taskId: existing.id,
@@ -130,26 +161,41 @@ export class AutomationService {
       phones: phones?.length ? phones : undefined,
       profileId: options?.profileId?.trim() || undefined,
       keepBrowserOpenOnChallenge: Boolean(options?.keepBrowserOpenOnChallenge),
-      source: options?.source?.trim() || undefined
+      source: options?.source?.trim() || undefined,
+      ...(options?.disableSmsUnlock ? { disableSmsUnlock: true } : {}),
+      ...(options?.skipRtCapture ? { skipRtCapture: true } : {}),
     };
 
     // Create Task record (no accountId — credentials are in payload)
     const task = await this.prisma.task.create({
       data: {
         type: taskType,
+        seatEmail:options?.familyTarget?childCredentials?.email:null,stage:options?.familyTarget?"check":null,
+        batchId:options?.batchId, operationKey:options?.familyTarget?"child-"+options.familyTarget.childId:null,
         status: "PENDING",
         source: payload.source || "manual",
+        accountId: options?.familyTarget?.accountId ?? options?.accountId,
+        familyGroupId: options?.familyTarget?.familyGroupId,
         // Store action + email (NOT password) for display purposes
         payload: JSON.stringify({
           action,
           email: credentials.email,
-          childEmail: childCredentials?.email,
+          ...(options?.motherEmail ? { motherEmail: options.motherEmail } : {}),
+          ...(options?.accountRole ? { accountRole: options.accountRole } : {}),
+          childEmail: childCredentials?.email, childAccountId:options?.familyTarget?.childId,
           profileId: payload.profileId,
           source: payload.source,
+          ...(options?.disableSmsUnlock ? { disableSmsUnlock: true } : {}),
+          ...(options?.skipRtCapture ? { skipRtCapture: true } : {}),
         })
       }
     });
 
+    if (options?.familyTarget) {
+      await this.prisma.agentAccount.update({
+        where: { id: options.familyTarget.childId }, data: { lastTaskId: task.id },
+      });
+    }
     const jobOptions = options?.source === "rosetta-account-repair" || options?.source === "rosetta-account-auto-import"
       ? { ...JOB_DEFAULTS, attempts: 1 }
       : JOB_DEFAULTS;
@@ -157,12 +203,15 @@ export class AutomationService {
     // Enqueue BullMQ job with full credentials
     await this.automationQueue.add(
       action,
-      { ...payload, taskId: task.id },
+      options?.familyTarget ? ({action,taskId:task.id,accountId:task.accountId} as unknown as AutomationPayload) : { ...payload, taskId: task.id },
       {
-        ...jobOptions,
+        ...jobOptions, ...(options?.familyTarget?{attempts:1}:{}),
         jobId: `automation-${task.id}`
       }
-    );
+    ).catch(async error => {
+      if(options?.familyTarget)return; // durable task is picked up by queue reconciliation
+      throw error;
+    });
 
     return {
       taskId: task.id,
@@ -226,9 +275,13 @@ export class AutomationService {
         if (parsed.phoneVerifyResult) {
           result = { ...result, phoneVerifyResult: parsed.phoneVerifyResult };
         }
-        // Include OAuth token data so client can save it
-        if (parsed.token) {
+        // Include OAuth token data ONLY for direct client-supplied credential tasks,
+        // never for stored-credential console/account tasks on this public polling endpoint.
+        if (parsed.token && !["console-family", "agent-account", "rosetta-account-repair"].includes(task.source || "")) {
           result = { ...result, ...parsed.token };
+        } else if (result && ["console-family", "agent-account", "rosetta-account-repair"].includes(task.source || "")) {
+          const { refresh_token: _rt, access_token: _at, ...safeResult } = result as Record<string, unknown>;
+          result = { ...safeResult, hasToken: Boolean(_rt) };
         }
       } catch {
         // ignore parse errors
@@ -272,7 +325,7 @@ export class AutomationService {
       grant_type: "authorization_code"
     });
 
-    const response = await fetch(OAUTH_TOKEN_URL, {
+    const response = await proxyAwareFetch(familyProxyUrl(process.env), OAUTH_TOKEN_URL, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: params.toString()
@@ -295,7 +348,11 @@ export class AutomationService {
    * Start an automation task from the web console.
    * Uses credentials stored in the Account DB record.
    */
-  async consoleStart(accountId: string, action: "accept-invite" | "phone-verify") {
+  async consoleStart(
+    accountId: string,
+    action: "oauth" | "accept-invite" | "phone-verify",
+    opts?: { disableSmsUnlock?: boolean },
+  ) {
     const account = await this.prisma.account.findUnique({
       where: { id: accountId },
       select: {
@@ -313,19 +370,22 @@ export class AutomationService {
       throw new BadRequestException(`Account ${account.loginEmail} has no password configured`);
     }
 
-    // Get available phones from PhonePool for phone-verify or accept-invite
-    const phones = await this.prisma.phonePool.findMany({
-      where: { status: "available" },
-      orderBy: { usedCount: "asc" },
-      take: 5,
-      select: { phoneNumber: true, countryCode: true, smsUrl: true },
-    });
+    let phoneInfos: PhoneInfo[] = [];
+    if (action !== "oauth") {
+      // Get available phones from PhonePool for phone-verify or accept-invite
+      const phones = await this.prisma.phonePool.findMany({
+        where: { status: "available" },
+        orderBy: { usedCount: "asc" },
+        take: 5,
+        select: { phoneNumber: true, countryCode: true, smsUrl: true },
+      });
 
-    const phoneInfos: PhoneInfo[] = phones.map((p) => ({
-      phoneNumber: p.phoneNumber,
-      countryCode: p.countryCode,
-      smsUrl: p.smsUrl,
-    }));
+      phoneInfos = phones.map((p) => ({
+        phoneNumber: p.phoneNumber,
+        countryCode: p.countryCode,
+        smsUrl: p.smsUrl,
+      }));
+    }
 
     return this.startAutomation(
       action,
@@ -335,7 +395,15 @@ export class AutomationService {
         recoveryEmail: account.recoveryEmail ?? undefined,
         totpSecret: account.totpSecret ?? undefined,
       },
-      phoneInfos.length > 0 ? phoneInfos : undefined
+      phoneInfos.length > 0 ? phoneInfos : undefined,
+      undefined,
+      {
+        ...opts,
+        accountId: account.id,
+        motherEmail: account.loginEmail,
+        accountRole: "mother",
+        source: "console-account",
+      },
     );
   }
 

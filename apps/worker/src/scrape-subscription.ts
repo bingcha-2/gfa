@@ -9,8 +9,8 @@ import type { Page } from "playwright";
 export interface SubscriptionInfo {
   /** Parsed expiry date, or null if not found */
   expiresAt: Date | null;
-  /** Derived status based on whether expiresAt is in the future */
-  status: "ACTIVE" | "EXPIRED" | "SUSPENDED";
+  /** Null means only the plan was identified. Keep prior billing observations. */
+  status: "ACTIVE" | "EXPIRED" | "SUSPENDED" | null;
   /** Plan name extracted from the page, e.g. "Google AI Ultra 30 TB" */
   planName: string | null;
 }
@@ -31,29 +31,36 @@ const GOOGLE_ONE_URL = "https://one.google.com/about/plans?hl=en";
  *   We extract both the plan name and renewal date from this single page.
  *
  * Fallback — Google One plans page (`one.google.com/about/plans`):
- *   Used only when the subscriptions page navigation fails entirely.
+ *   Used if the wallet page does not provide a clear subscription result.
  */
+export type ScrapeDebugLog = (msg: string) => void | Promise<void>;
+
+function snippet(text: string, max = 240): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, max);
+}
+
 export async function scrapeSubscriptionInfo(
-  page: Page
+  page: Page,
+  onDebug?: ScrapeDebugLog
 ): Promise<SubscriptionInfo | null> {
   // --- Primary: Wallet & subscriptions page ---
-  const fromSubs = await scrapeFromSubscriptionsPage(page);
+  const fromSubs = await scrapeFromSubscriptionsPage(page, onDebug);
   if (fromSubs) return fromSubs;
 
   // --- Fallback: Google One plans page ---
-  return scrapeFromGoogleOnePage(page);
+  return scrapeFromGoogleOnePage(page, onDebug);
 }
 
 /**
  * PRIMARY: scrape from Google Account Wallet & subscriptions page.
  * This page shows "Google One\nGoogle AI Ultra (30 TB)\nRenews on Apr 28, 2026".
  */
-async function scrapeFromSubscriptionsPage(page: Page): Promise<SubscriptionInfo | null> {
+async function scrapeFromSubscriptionsPage(page: Page, onDebug?: ScrapeDebugLog): Promise<SubscriptionInfo | null> {
   try {
     await page.goto(GOOGLE_SUBSCRIPTIONS_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
 
     // Google's subscriptions page loads content asynchronously via JS.
-    // Wait up to 8 seconds for "Google One" or "subscription" text to appear,
+    // Wait up to 8 seconds for plan content, ignoring the Wallet & subscriptions navigation to appear,
     // polling every 500ms. This prevents false SUSPENDED from incomplete page loads.
     let pageText = "";
     const pollStart = Date.now();
@@ -62,7 +69,7 @@ async function scrapeFromSubscriptionsPage(page: Page): Promise<SubscriptionInfo
       await page.waitForTimeout(500);
       pageText = await page.evaluate(() => document.body.innerText);
       // If we see subscription-related content, the page has loaded enough
-      if (/Google\s+One/i.test(pageText) || /subscription/i.test(pageText) || /15\s*GB/i.test(pageText)) {
+      if (/Google\s+One/i.test(pageText) || /Google\s+AI\s+(?:Ultra|Pro)\b/i.test(pageText)) {
         break;
       }
     }
@@ -72,11 +79,11 @@ async function scrapeFromSubscriptionsPage(page: Page): Promise<SubscriptionInfo
     }
 
     // Check if "Google One" subscription exists on the page
-    const googleOneIdx = pageText.search(/Google\s+One/i);
+    const googleOneIdx = pageText.search(/Google\s+(?:One|AI\s+(?:Ultra|Pro)\b)/i);
     if (googleOneIdx === -1) {
-      // No Google One subscription found → SUSPENDED (free tier)
-      console.log(`[scrape-subscription] No "Google One" found on page after ${Date.now() - pollStart}ms. First 300 chars: ${pageText.slice(0, 300)}`);
-      return { expiresAt: null, status: "SUSPENDED", planName: null };
+      // An incomplete wallet page is not evidence that billing is suspended.
+      await onDebug?.(`[sub-scrape:wallet] no Google One/AI text found at ${page.url()} | sample="${snippet(pageText)}"`);
+      return null;
     }
 
     // Extract nearby text (500 chars after "Google One") for plan name + date
@@ -84,11 +91,14 @@ async function scrapeFromSubscriptionsPage(page: Page): Promise<SubscriptionInfo
 
     // Extract plan name: "Google AI Ultra (30 TB)" or "Google AI Premium (2 TB)"
     const planMatch = nearby.match(
-      /Google\s+(?:One\s+)?(?:AI\s+)?(?:Premium|Ultra|Plus|Basic|Standard)[\s\S]{0,30}?\(?\d+\s*(?:TB|GB)\)?/i
+      /Google\s+(?:One\s+)?(?:AI\s+)?(?:Premium|Ultra|Pro|Plus|Basic|Standard)[\s\S]{0,30}?\(?\d+\s*(?:TB|GB)\)?/i
     );
+    // The account badge is a standalone line, often repeated above Wallet navigation.
+    // Ignore inline upgrade offers and avoid borrowing dates from unrelated subscriptions.
+    const badge = pageText.match(/^[ \t]*(Google AI (?:Ultra|Pro)) plan[ \t]*$/im)?.[1];
     const planName = planMatch
       ? planMatch[0].replace(/[\n\r]+/g, " ").replace(/\s+/g, " ").trim()
-      : null;
+      : badge ?? null;
 
     // Detect payment failure / billing issues → treat as SUSPENDED
     // Google shows messages like:
@@ -144,13 +154,12 @@ async function scrapeFromSubscriptionsPage(page: Page): Promise<SubscriptionInfo
     }
 
     // Still nothing? Try generic date patterns on whole page
-    if (!expiresAt) {
+    if (!expiresAt && !badge) {
       expiresAt = parseExpiryDate(pageText);
     }
 
-    // Debug: log a snippet so we can diagnose parsing failures
-    if (!expiresAt) {
-      console.log(`[scrape-subscription] No date found. Nearby text (first 300 chars): ${nearby.slice(0, 300)}`);
+    if (!expiresAt && (badge || /^Google One[ \t]*\r?\n[ \t]*Google AI (?:Ultra|Pro)\b/im.test(pageText)) && planName) {
+      return { expiresAt: null, status: null, planName };
     }
 
     if (expiresAt) {
@@ -162,12 +171,12 @@ async function scrapeFromSubscriptionsPage(page: Page): Promise<SubscriptionInfo
       };
     }
 
-    // Google One found but no renewal date — likely billing issue (payment declined, etc.)
-    // A healthy active subscription always shows a renewal date.
-    console.log(`[scrape-subscription] Google One found but no renewal date. Plan: ${planName}. Marking as SUSPENDED.`);
-    return { expiresAt: null, status: "SUSPENDED", planName };
-  } catch {
+    // Missing dates can also mean that the wallet is still loading.
+    await onDebug?.(`[sub-scrape:wallet] matched Google One (plan=${planName ?? "null"}) but no renewal date/failure at ${page.url()} | nearby="${snippet(nearby)}"`);
+    return null;
+  } catch (err) {
     // Navigation failed — return null so fallback is tried
+    await onDebug?.(`[sub-scrape:wallet] error: ${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
     return null;
   }
 }
@@ -175,7 +184,7 @@ async function scrapeFromSubscriptionsPage(page: Page): Promise<SubscriptionInfo
 /**
  * FALLBACK: scrape from Google One plans page when subscriptions page fails.
  */
-async function scrapeFromGoogleOnePage(page: Page): Promise<SubscriptionInfo | null> {
+async function scrapeFromGoogleOnePage(page: Page, onDebug?: ScrapeDebugLog): Promise<SubscriptionInfo | null> {
   try {
     await page.goto(GOOGLE_ONE_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
     await page.waitForTimeout(2000);
@@ -186,11 +195,63 @@ async function scrapeFromGoogleOnePage(page: Page): Promise<SubscriptionInfo | n
     const expiresAt = parseExpiryDate(pageText);
 
     if (!currentPlanInfo) {
-      return { expiresAt: null, status: "SUSPENDED", planName: null };
-    }
+      // Never-subscribed free accounts land on the Google One upsell plans page
+      // ("Choose the plan that's right for you" / "Upgrade" with no "Current plan" card).
+      const isFreeUpsellPage =
+        /choose\s+the\s+plan\s+that['’]s\s+right\s+for\s+you|选择适合您的方案|选择适合你的方案|選擇適合您的方案/i.test(pageText) &&
+        /\bupgrade\b|升级|升級/i.test(pageText);
+      if (isFreeUpsellPage) {
+        await onDebug?.(`[sub-scrape:one] matched never-subscribed upsell page at ${page.url()} -> 免费版 15 GB`);
+        return { expiresAt: null, status: "SUSPENDED", planName: "免费版 15 GB" };
+      }
 
+      // Apple App Store / externally billed or cancelled-but-active plans often omit
+      // the "Current plan" card and show "Your membership will end on <date>" +
+      // "Manage your plan in the Apple App Store". Check /storage to identify tier.
+      const isExternalManaged =
+        Boolean(expiresAt) ||
+        /manage\s+your\s+plan\s+in|apple\s+app\s+store|membership\s+will\s+end\s+on/i.test(pageText);
+      if (isExternalManaged) {
+        let detectedPlan: string | null = null;
+        try {
+          await page.goto("https://one.google.com/storage?hl=en", { waitUntil: "domcontentloaded", timeout: 45_000 });
+          await page.waitForTimeout(2000);
+          const storageText = await page.evaluate(() => document.body.innerText);
+          if (/Google\s+AI\s+Ultra/i.test(storageText) || /\bof\s+30\s*TB\b|\b30\s*TB\s+total\b/i.test(storageText)) {
+            detectedPlan = "Google AI Ultra 30 TB";
+          } else if (/Google\s+AI\s+Pro/i.test(storageText)) {
+            detectedPlan = "Google AI Pro 2 TB";
+          } else {
+            const cap = storageText.match(/\bof\s+(\d+(?:\.\d+)?\s*(?:TB|GB))\b/i);
+            if (cap && cap[1].toUpperCase() !== "15 GB") {
+              const size = cap[1].replace(/\s+/g, " ").toUpperCase();
+              detectedPlan = size === "30 TB" ? "Google AI Ultra 30 TB" : `Google One ${size}`;
+            }
+          }
+          await onDebug?.(`[sub-scrape:one:storage] external-managed plan=${detectedPlan ?? "null"} expires=${expiresAt?.toISOString() ?? "null"}`);
+        } catch (storageErr) {
+          await onDebug?.(`[sub-scrape:one:storage] error: ${storageErr instanceof Error ? storageErr.message.slice(0, 120) : String(storageErr)}`);
+        }
+        if (detectedPlan || expiresAt) {
+          const now = new Date();
+          return {
+            expiresAt,
+            status: expiresAt ? (expiresAt > now ? "ACTIVE" : "EXPIRED") : null,
+            planName: detectedPlan,
+          };
+        }
+      }
+
+      await onDebug?.(`[sub-scrape:one] no Current plan section at ${page.url()} | sample="${snippet(pageText)}"`);
+      return null;
+    }
     if (currentPlanInfo.isFreeTier) {
-      return { expiresAt: null, status: "SUSPENDED", planName: null };
+      // Keep free accounts outside paid-order allocation.
+      return { expiresAt: null, status: "SUSPENDED", planName: "免费版 15 GB" };
+    }
+    if (!currentPlanInfo.planName) {
+      await onDebug?.(`[sub-scrape:one] Current plan section found but no planName at ${page.url()} | sample="${snippet(pageText)}"`);
+      return null;
     }
 
     if (expiresAt) {
@@ -202,9 +263,9 @@ async function scrapeFromGoogleOnePage(page: Page): Promise<SubscriptionInfo | n
       };
     }
 
-    // Paid plan found but no renewal date — treat as SUSPENDED (billing issue likely)
-    return { expiresAt: null, status: "SUSPENDED", planName: currentPlanInfo.planName };
-  } catch {
+    return { expiresAt: null, status: null, planName: currentPlanInfo.planName };
+  } catch (err) {
+    await onDebug?.(`[sub-scrape:one] error: ${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
     return null;
   }
 }
@@ -301,9 +362,8 @@ function extractCurrentPlanSection(text: string): CurrentPlanSection | null {
   const afterLabel = text.slice(cpMatch.index + cpMatch[0].length, cpMatch.index + cpMatch[0].length + 300);
 
   // Free tier detection: "15 GB" near "$0" / "¥0" / "included with your Google Account"
-  const hasFreeTierIndicator =
-    /(?:\$0|¥0|￥0|₩0|0원|included\s+with\s+your\s+Google|Google\s*계정에\s*포함됨)/i.test(afterLabel) ||
-    (/15\s*GB/i.test(afterLabel) && !/Google\s+(One|AI)/i.test(afterLabel));
+  const hasFreeTierIndicator = /\b15\s*GB\b/i.test(afterLabel) &&
+    !/Google\s+(?:One\s+)?AI\s+(?:Ultra|Pro|Premium|Plus)/i.test(afterLabel.split(/15\s*GB/i)[0]!);
 
   if (hasFreeTierIndicator) {
     return { planName: null, isFreeTier: true };
@@ -312,7 +372,7 @@ function extractCurrentPlanSection(text: string): CurrentPlanSection | null {
   // Extract plan name from the nearby text only
   // Pattern 1: "Google AI Ultra\n30 TB" or "Google One AI Premium\n2 TB"
   const googlePlanMatch = afterLabel.match(
-    /(?:Google\s+(?:One\s+)?(?:AI\s+)?(?:Premium|Ultra|Plus|Basic|Standard)[\s\S]{0,15}?\d+\s*(?:TB|GB))/i
+    /(?:Google\s+(?:One\s+)?(?:AI\s+)?(?:Premium|Ultra|Pro|Plus|Basic|Standard)[\s\S]{0,15}?\d+\s*(?:TB|GB))/i
   );
   if (googlePlanMatch) {
     return {
@@ -320,6 +380,9 @@ function extractCurrentPlanSection(text: string): CurrentPlanSection | null {
       isFreeTier: false,
     };
   }
+
+  const namedPlan = afterLabel.match(/^\s*(Google AI (?:Ultra|Pro))(?: plan)?[ \t]*(?:\r?\n|$)/i);
+  if (namedPlan) return { planName: namedPlan[1], isFreeTier: false };
 
   // Pattern 2: Just a storage amount near "Current plan" (e.g. "2 TB", "100 GB")
   const storageMatch = afterLabel.match(/(\d+)\s*(TB|GB)/i);

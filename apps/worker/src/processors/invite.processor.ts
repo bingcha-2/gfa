@@ -1,3 +1,6 @@
+import { loginMother } from "../mother-login";
+import {randomUUID} from "node:crypto";
+import {sameAccount} from "../empty-family";
 /**
  * Invite member processor.
  *
@@ -31,7 +34,8 @@ import { gmailLogin } from "../gmail-login";
 import { handleLoginResult } from "../handle-login-result";
 import { ensureFamilyGroup } from "../ensure-family-group";
 import { checkTransferBatchProgress } from "../check-transfer-progress";
-import { recalcGroupCountsFromDB } from "./sync.processor";
+import {scanPageForMemberGaiaId,recordInvitation} from "../invite-proof";
+import {leaseWhere} from "../lease";
 import { Queue } from "bullmq";
 
 const GOOGLE_FAMILY_URL = "https://myaccount.google.com/family/details?hl=en";
@@ -113,6 +117,12 @@ export async function processInvite(
 
   const logger = new TaskLogger(prisma, taskId, workerId);
   const browser = new WorkerBrowser();
+  const reservation=await prisma.task.findUnique({where:{id:taskId},select:{seatEmail:true,familyGroupId:true,accountId:true}});
+  const pinned=!!reservation?.seatEmail;
+  let sending=false;
+  if(pinned && (reservation.seatEmail!==userEmail||reservation.accountId!==accountId||reservation.familyGroupId!==familyGroupId)){
+    await logger.updateStatus("MANUAL_REVIEW",{code:"ROSTER_CHANGED",message:"目标组与预留名单不符"});return;
+  }
 
   if (!accountId) {
     console.error(`[worker:${workerId}] invite job ${taskId} has no accountId — dropping stale job`);
@@ -127,6 +137,7 @@ export async function processInvite(
 
   // Acquire a free profile + account lock from pool (AFTER account validation to avoid resource leak)
   let profileId: string | null = null;
+  let debugUrl: string | null = null;
   let stopHeartbeat: (() => void) | null = null;
   // Track accountId for account lock release; may change on fallback
   let lockedAccountId: string | null = null;
@@ -141,6 +152,7 @@ export async function processInvite(
       const accountUnhealthy = account.status !== "HEALTHY";
 
       if (cooldownSecs > 0 || inviteCooldownSecs > 0 || accountUnhealthy) {
+        if(pinned)throw Error("所选母号不可用或冷却中，未切换到其他家庭组");
         const reasons: string[] = [];
         if (cooldownSecs > 0) reasons.push(`登录冷却中(${cooldownSecs}秒)`);
         if (inviteCooldownSecs > 0) reasons.push(`邀请冷却中(${Math.ceil(inviteCooldownSecs/3600)}小时)`);
@@ -199,72 +211,26 @@ export async function processInvite(
       }
     }
 
-    // We will manually acquire the account lock first, so we can do a DB check
-    // BEFORE opening the heavy Adspower browser instance.
-    let debugUrl: string | null = null;
-    const maxRetries = pool.poolSize;
-    const failedProfiles = new Set<string>();
-    let lastOpenError = "";
-    const canForceClose = pool.createForceCloseGuard(workerId);
-
-    try {
-      // Re-check self-termination BEFORE even acquiring block lock
-      const preCheck = await prisma.task.findUnique({ where: { id: taskId } });
-      if (preCheck?.status === "INVITE_SENT" || preCheck?.status === "SUCCESS") {
-        await logger.log("INFO", "Self-terminating immediately (picked up from queue but DB says already done)");
-        return;
-      }
-    } catch(e) {}
-
-    for (let attempt = 0; attempt < maxRetries; attempt++) {
-      const acquiredLock = await pool.acquireForAccount(workerId, accountId, 180_000, failedProfiles);
-      profileId = acquiredLock.profileId;
-      lockedAccountId = accountId;
-
-      // ── NEW: Self-Termination Check (after acquiring lock but before opening browser) ──
-      const currentState = await prisma.task.findUnique({ where: { id: taskId } });
-      if (currentState?.status === "INVITE_SENT" || currentState?.status === "SUCCESS") {
-        await logger.log("INFO", "Self-terminating: task was already completed by another worker batch.");
-        return; // finally block will gracefully release lock and profile
-      }
-
-      try {
-        const opened = await adspower.openProfile(profileId, canForceClose);
-        debugUrl = opened.debugUrl;
-        break; // Success!
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        lastOpenError = msg;
-        await logger.log("WARN", `openProfile(${profileId}) failed: ${msg}. Retrying...`);
-        failedProfiles.add(profileId);
-        await adspower.closeProfile(profileId).catch(() => {});
-        await pool.release(profileId, workerId).catch(() => {});
-        await pool.releaseAccount(lockedAccountId, workerId).catch(() => {});
-        profileId = null;
-        lockedAccountId = null;
-      }
-    }
-
-    if (!debugUrl || !profileId) {
-      throw new Error(`Failed to open any adspower profile for account ${accountId}${lastOpenError ? `: ${lastOpenError}` : ""}`);
-    }
-
-    // Start heartbeat AFTER successful profile open
+    await logger.checkCancelled();
+    const acquired=await pool.acquireAndOpen(workerId,accountId,adspower, {motherEmail: account.loginEmail});
+    profileId=acquired.profileId;
+    debugUrl=acquired.debugUrl;
+    lockedAccountId=accountId;
+    await logger.checkCancelled();
     stopHeartbeat = pool.startHeartbeat(profileId, accountId, workerId);
 
     await logger.log("INFO", `Starting invite for ${userEmail}`, { profileId });
 
-    const page = await browser.connect(debugUrl);
+    const page = await browser.connect(debugUrl, acquired.retained);
     await logger.log("INFO", "Browser connected via CDP");
 
-    // Gmail auto-login (required every time — browser clears cache on start)
-    const loginResult = await gmailLogin(page, account, logger);
+    const loginResult = await (acquired.retained ? loginMother : gmailLogin)(page, account, logger);
     if (!loginResult.success) {
       // ── Login failed: try to switch to another account ──
       // Clean up current browser session first
       await browser.disconnect().catch(() => {});
       if (profileId) {
-        await adspower.closeProfile(profileId).catch(() => {});
+        await pool.closeOwned(profileId,workerId,adspower).catch(() => {});
         await pool.release(profileId, workerId).catch(() => {});
         profileId = null;
       }
@@ -280,6 +246,7 @@ export async function processInvite(
         `Login failed for account ${accountId}. Searching for alternative...`
       );
 
+      if(pinned)throw Error("所选母号登录失败，请检查登录状态");
       // Try to find alternative account — but limit total switches to prevent cascading damage.
       // Each switch consumes one BullMQ attempt. With attempts=3, we allow at most 2 switches.
       const MAX_ACCOUNT_SWITCHES = 2;
@@ -354,7 +321,7 @@ export async function processInvite(
     await pool.setLastAccount(profileId!, accountId);
 
     // Ensure family group exists
-    const ensureResult = await ensureFamilyGroup(page, account, prisma, logger);
+    const ensureResult = pinned ? {familyGroupId} : await ensureFamilyGroup(page, account, prisma, logger);
     familyGroupId = ensureResult.familyGroupId;
 
 
@@ -363,6 +330,7 @@ export async function processInvite(
     await logger.log("INFO", "Navigated to Google Family page");
 
     // Lightweight pre-invite: count member cards (no detail page visits)
+    if(pinned)await sameAccount(page,account.loginEmail);
     const preInviteCardCount = await countMemberCardsOnPage(page);
     await logger.log("INFO", `Pre-invite member card count: ${preInviteCardCount}`);
 
@@ -376,36 +344,19 @@ export async function processInvite(
       },
     });
 
-    if (existingMember) {
-      await logger.log("INFO",
-        `[invite] Idempotency: ${userEmail} already in group (status=${existingMember.status}). Skipping invite.`
-      );
-
-
-      await logger.updateStatus("INVITE_SENT");
-      if (orderId) {
-        await logger.updateOrderStatus(orderId, "INVITE_SENT", `Member ${userEmail} already in family group`);
+    if(existingMember){
+      const verified=await scanPageForMemberGaiaId(page,userEmail,prisma,familyGroupId);
+      if(!verified || existingMember.status!=="PENDING"){
+        await logger.updateStatus("MANUAL_REVIEW",{code:"INVITE_UNCONFIRMED",message:"已有成员记录，请先核对实际邀请状态"});
+        return;
       }
-
-      // Post-task sync already done above
-      await logger.log("INFO", "Invite completed successfully (idempotent — already present)");
-
-      if (deps.inviteQueue) {
-        await checkTransferBatchProgress(prisma, taskId, deps.inviteQueue).catch((err) =>
-          logger.log("WARN", `Transfer progress check failed: ${err instanceof Error ? err.message : String(err)}`)
-        );
-      }
-      return; // Skip the actual invite
+      await recordInvitation(prisma,taskId,familyGroupId,userEmail,verified,memberExpiresAt,orderId);
+      return;
     }
-
+    await logger.checkCancelled();
+    sending=true;
     await executeInviteOnPage(page, userEmail, logger, prisma, familyGroupId, preInviteCardCount);
 
-
-    await logger.updateStatus("INVITE_SENT");
-
-    if (orderId) {
-      await logger.updateOrderStatus(orderId, "INVITE_SENT", `Invite sent to ${userEmail}`);
-    }
 
     // --- Capture gaiaId from family page after invite ---
     let capturedGaiaId: string | undefined;
@@ -424,47 +375,12 @@ export async function processInvite(
       await logger.log("WARN", "gaiaId capture failed — will be filled on next sync");
     }
 
-    // Upsert FamilyMember with gaiaId
-    try {
-      await prisma.familyMember.upsert({
-        where: { familyGroupId_email: { familyGroupId, email: userEmail } },
-        update: {
-          status: "PENDING",
-          displayName: userEmail.split("@")[0],
-          expiresAt: memberExpiresAt,
-          ...(capturedGaiaId ? { googleMemberId: capturedGaiaId } : {}),
-        },
-        create: {
-          familyGroupId,
-          email: userEmail,
-          displayName: userEmail.split("@")[0],
-          role: "member",
-          status: "PENDING",
-          expiresAt: memberExpiresAt,
-          joinedAt: new Date(),
-          googleMemberId: capturedGaiaId ?? undefined,
-        },
-      });
-
-      const existingInvite = await prisma.familyInvite.findFirst({
-        where: { familyGroupId, email: userEmail, status: "SENT" },
-      });
-      if (!existingInvite) {
-        await prisma.familyInvite.create({ data: { familyGroupId, email: userEmail, status: "SENT" } });
-      }
-    } catch (dbErr) {
-      await logger.log("WARN", `Failed to record invite in DB: ${dbErr instanceof Error ? dbErr.message : String(dbErr)}`);
+    if (!capturedGaiaId) {
+      await logger.updateStatus("MANUAL_REVIEW",{code:"INVITE_UNCONFIRMED",message:"Google 尚未确认该邮箱的邀请，请核对名单"});
+      return;
     }
-
-    // Recalculate group counts from DB (FamilyMember records) instead of page card counting.
-    // countMemberCardsOnPage was unreliable: it sometimes counted the family manager card,
-    // inflating memberCount by 1 and causing phantom "no available slots".
-    try {
-      await recalcGroupCountsFromDB(prisma, familyGroupId, logger);
-    } catch (countErr) {
-      await logger.log("WARN", `Post-invite recount failed (non-fatal): ${countErr instanceof Error ? countErr.message : String(countErr)}`);
-    }
-
+    await recordInvitation(prisma,taskId,familyGroupId,userEmail,capturedGaiaId,memberExpiresAt,orderId);
+    await logger.log("INFO","Status → INVITE_SENT");
     await logger.log("INFO", "Invite completed successfully");
 
     // Transfer batch callback
@@ -477,12 +393,13 @@ export async function processInvite(
     // ── Batch invite: process additional waiting/active invite jobs for the same group ──
     // This avoids redundant browser open/login cycles when multiple invites are queued.
     // Instead of querying BullMQ (which misses ACTIVE tasks), we query the database.
+    const parent = await prisma.task.findUniqueOrThrow({where:{id:taskId},select:{batchId:true}});
     const batchTasks = await prisma.task.findMany({
       where: {
         accountId,
         familyGroupId,
         type: "INVITE_MEMBER",
-        status: { in: ["PENDING", "RUNNING"] },
+        status: "PENDING", cancelRequested:false, batchId:parent.batchId, attempt:0,
         id: { not: taskId },
       },
       orderBy: { createdAt: "asc" },
@@ -497,7 +414,7 @@ export async function processInvite(
         where: { id: familyGroupId },
         select: { availableSlots: true },
       });
-      if (!groupState || groupState.availableSlots <= 0) {
+      if (!groupState || (!nextTask.seatEmail && groupState.availableSlots <= 0)) {
         await logger.log("INFO", `[batch] No available slots — stopping batch`);
         break;
       }
@@ -517,12 +434,17 @@ export async function processInvite(
         ? new Date(payload.memberExpiresAt)
         : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
-      if (!nextUserEmail) continue;
+      if (!nextUserEmail || (nextTask.seatEmail && nextTask.seatEmail!==nextUserEmail)) continue;
 
-      const batchLogger = new TaskLogger(prisma, nextTask.id, workerId);
+      const siblingLease=randomUUID(); const batchLogger = new TaskLogger(prisma, nextTask.id, workerId,siblingLease);
 
       try {
-        await batchLogger.updateStatus("RUNNING");
+        const claimed = await prisma.task.updateMany({
+          where:{id:nextTask.id,status:"PENDING",attempt:0,cancelRequested:false,batchId:parent.batchId,
+            ...(parent.batchId ? {batch:{paused:false}} : {})},
+          data:{leaseId:siblingLease,leaseUntil:new Date(Date.now()+900000),workerId:"batch:"+workerId,status:"RUNNING",startedAt:new Date(),attempt:1}
+        });
+        if(!claimed.count) continue;
         await batchLogger.log("INFO", `[batch] Processing as part of batch (DB Takeover)`);
 
         // Extend the original job's lock so BullMQ doesn't think the parent stalled
@@ -542,20 +464,14 @@ export async function processInvite(
           },
         });
 
-        if (alreadyExists) {
-          await batchLogger.log("INFO", `[batch] ${nextUserEmail} already in group — skipping`);
-          await batchLogger.updateStatus("INVITE_SENT");
-          if (nextOrderId) {
-            await batchLogger.updateOrderStatus(nextOrderId, "INVITE_SENT", `Member ${nextUserEmail} already in family group`);
-          }
+        if(alreadyExists){
+          const verified=await scanPageForMemberGaiaId(page,nextUserEmail,prisma,familyGroupId);
+          if(!verified || alreadyExists.status!=="PENDING")throw Error("已有成员记录，请核对实际邀请状态");
+          await recordInvitation(prisma,nextTask.id,familyGroupId,nextUserEmail,verified,nextMemberExpiresAt,nextOrderId,siblingLease);
         } else {
           // Execute the invite
+          await batchLogger.checkCancelled();
           await executeInviteOnPage(page, nextUserEmail, batchLogger, prisma, familyGroupId);
-
-          await batchLogger.updateStatus("INVITE_SENT");
-          if (nextOrderId) {
-            await batchLogger.updateOrderStatus(nextOrderId, "INVITE_SENT", `Invite sent to ${nextUserEmail}`);
-          }
 
           // Capture gaiaId
           let batchGaiaId: string | undefined;
@@ -567,40 +483,11 @@ export async function processInvite(
             batchGaiaId = await scanPageForMemberGaiaId(page, nextUserEmail, prisma, familyGroupId);
           } catch { /* non-fatal */ }
 
-          // Upsert member record
-          await prisma.familyMember.upsert({
-            where: { familyGroupId_email: { familyGroupId, email: nextUserEmail } },
-            update: {
-              status: "PENDING",
-              displayName: nextUserEmail.split("@")[0],
-              expiresAt: nextMemberExpiresAt,
-              ...(batchGaiaId ? { googleMemberId: batchGaiaId } : {}),
-            },
-            create: {
-              familyGroupId,
-              email: nextUserEmail,
-              displayName: nextUserEmail.split("@")[0],
-              role: "member",
-              status: "PENDING",
-              expiresAt: nextMemberExpiresAt,
-              joinedAt: new Date(),
-              googleMemberId: batchGaiaId ?? undefined,
-            },
-          }).catch((e) => batchLogger.log("WARN", `DB upsert failed: ${e instanceof Error ? e.message : String(e)}`));
-
-          const existingInvite = await prisma.familyInvite.findFirst({
-            where: { familyGroupId, email: nextUserEmail, status: "SENT" },
-          });
-          if (!existingInvite) {
-            await prisma.familyInvite.create({ data: { familyGroupId, email: nextUserEmail, status: "SENT" } }).catch(() => {});
+          if (!batchGaiaId) {
+            await batchLogger.updateStatus("MANUAL_REVIEW",{code:"INVITE_UNCONFIRMED",message:"未能确认邀请，请核对名单"});
+            break;
           }
-
-          // Recalculate group counts from DB records (reliable, avoids manager card miscount)
-          try {
-            await recalcGroupCountsFromDB(prisma, familyGroupId, batchLogger);
-          } catch (countErr) {
-            await batchLogger.log("WARN", `Post-invite recount failed (non-fatal): ${countErr instanceof Error ? countErr.message : String(countErr)}`);
-          }
+          await recordInvitation(prisma,nextTask.id,familyGroupId,nextUserEmail,batchGaiaId,nextMemberExpiresAt,nextOrderId,siblingLease);
         }
 
         // Note: We DO NOT call moveToCompleted on BullMQ here.
@@ -618,8 +505,9 @@ export async function processInvite(
       } catch (batchErr) {
         const errMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
         await batchLogger.log("ERROR", `[batch] Invite failed: ${errMsg}`);
-        await batchLogger.updateStatus("FAILED_RETRYABLE", {
-          code: "BATCH_INVITE_ERROR",
+        if(batchErr instanceof UnrecoverableError && batchErr.message.includes("取消")) break;
+        await batchLogger.updateStatus("MANUAL_REVIEW", {
+          code: "INVITE_UNCONFIRMED",
           message: errMsg,
         });
         // Stop batch on first failure — remaining jobs stay in DB for normal processing
@@ -631,6 +519,13 @@ export async function processInvite(
       await logger.log("INFO", `[batch] Processed ${batchCount} additional invite(s) in this session`);
     }
   } catch (error) {
+    if(pinned){
+      if(sending){
+        await prisma.task.updateMany({where:{id:taskId,status:"RUNNING",...leaseWhere(taskId)},data:{status:"MANUAL_REVIEW",retryAt:null,finishedAt:new Date(),lastErrorCode:"INVITE_UNCONFIRMED",lastErrorMessage:"请核对邀请状态，避免重复邀请"}});
+        return;
+      }
+      throw error;
+    }
     // --- Auto-reassign: intercept MANUAL_REVIEW and FAMILY_FULL ---
     // FAMILY_FULL always triggers reassign (with or without orderId).
     // MANUAL_REVIEW only triggers reassign when orderId exists (order-backed tasks).
@@ -758,7 +653,7 @@ export async function processInvite(
             try {
               const siblingTasks = await prisma.task.findMany({
                 where: {
-                  familyGroupId: oldGroupId,
+                  familyGroupId: oldGroupId,seatEmail:null,batchId:null,
                   type: "INVITE_MEMBER",
                   status: { in: ["PENDING"] },
                   id: { not: taskId },
@@ -1236,7 +1131,7 @@ export async function processInvite(
     stopHeartbeat?.();
     await browser.disconnect().catch(() => {});
     if (profileId) {
-      await adspower.closeProfile(profileId).catch(() => {});
+      if (debugUrl) await pool.closeOwned(profileId,workerId,adspower).catch(() => {});
       await pool.release(profileId, workerId).catch(() => {});
     }
     if (lockedAccountId) {
@@ -1713,80 +1608,4 @@ export async function executeInviteOnPage(
 
   // outcome === "success" — invite was sent successfully
   await logger.log("INFO", "Invite result: SUCCESS (result page confirmed)");
-}
-
-async function scanPageForMemberGaiaId(
-  page: import("playwright").Page,
-  email: string,
-  prisma: PrismaClient,
-  familyGroupId: string
-): Promise<string | undefined> {
-  const result = await page.evaluate((targetEmail: string) => {
-    const links = document.querySelectorAll('a[href*="family/member/"]');
-    const lowerTarget = targetEmail.toLowerCase();
-    for (const link of Array.from(links)) {
-      const card = link.closest("li") ?? link.parentElement;
-      const cardText = card?.textContent?.toLowerCase() ?? "";
-      if (cardText.includes(lowerTarget)) {
-        const href = link.getAttribute("href") ?? "";
-        const match =
-          href.match(/\/g\/(\d+)/) ??
-          href.match(/\/member\/i\/([-\d]+)/) ??
-          href.match(/\/member\/([-\d]+)/);
-        return match?.[1] ?? null;
-      }
-    }
-    return null;
-  }, email);
-
-  if (result) return result;
-
-  // Fallback: If Google hid the email text entirely, look for any new GAIA ID on the page 
-  // that we don't already know about in the DB.
-  // IMPORTANT: Exclude the family manager's GAIA ID — it also appears in the member links
-  // but must NOT be assigned to a child member. The manager card is identified by the
-  // "Family manager" (or localized) label in the card text.
-  const allIdsWithContext = await page.evaluate(() => {
-    const links = document.querySelectorAll('a[href*="family/member/"]');
-    const managerKw = [
-      "family manager", "家庭群组管理员", "家庭群組管理員",
-      "관리자", "管理者", "quản lý",
-    ];
-    const results: Array<{ id: string; isManager: boolean }> = [];
-    const seen = new Set<string>();
-
-    for (const link of Array.from(links)) {
-      const href = link.getAttribute("href") ?? "";
-      const match =
-        href.match(/\/g\/(\d+)/) ??
-        href.match(/\/member\/i\/([-\d]+)/) ??
-        href.match(/\/member\/([-\d]+)/);
-      if (!match?.[1] || seen.has(match[1])) continue;
-      seen.add(match[1]);
-
-      const card = link.closest("li") ?? link.parentElement;
-      const cardText = card?.textContent?.toLowerCase() ?? "";
-      const isManager = managerKw.some((kw) => cardText.includes(kw));
-      results.push({ id: match[1], isManager });
-    }
-    return results;
-  });
-
-  // Filter out manager and already-known IDs
-  const nonManagerIds = allIdsWithContext.filter((r) => !r.isManager).map((r) => r.id);
-
-  if (nonManagerIds.length > 0) {
-    const existing = await prisma.familyMember.findMany({
-      where: { familyGroupId, googleMemberId: { in: nonManagerIds } },
-      select: { googleMemberId: true }
-    });
-    const existingSet = new Set(existing.map(e => e.googleMemberId!));
-    const newIds = nonManagerIds.filter(id => !existingSet.has(id));
-    if (newIds.length > 0) {
-      // Pick the first new ID, assuming this is the one we just invited
-      return newIds[0];
-    }
-  }
-
-  return undefined;
 }

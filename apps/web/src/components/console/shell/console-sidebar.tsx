@@ -84,7 +84,7 @@ function getPrefix() {
 }
 
 export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
-  const { user, stats } = useConsole();
+  const { user, stats, rosterEmptyCount } = useConsole();
   const pathname = usePathname();
   const router = useRouter();
   const prefix = getPrefix();
@@ -103,6 +103,7 @@ export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar
 
   function isActive(url: string) {
     if (url === `/${prefix}`) return pathname === `/${prefix}` || pathname === "/console";
+    if (url === `/${prefix}/groups` && pathname === `/${prefix}/accounts`) return true;
     return pathname.startsWith(url);
   }
 
@@ -114,7 +115,7 @@ export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar
     });
   }
 
-  const availableSlots = stats?.availableSlots ?? 0;
+  const agUsableGroups = rosterEmptyCount;
   const activeOrders = stats?.activeOrders ?? 0;
   const manualReviewTasks = stats?.manualReviewTasks ?? 0;
   const unusedCodes = stats?.unusedCodes ?? 0;
@@ -173,17 +174,17 @@ export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar
   ];
 
   const familyItems: NavItem[] = [
-    { id: "accounts", title: "母号池", url: `/${prefix}/accounts`, icon: <UsersIcon />, metric: `${stats?.totals?.accounts ?? 0}`, permKey: "accounts" },
-    { id: "groups", title: "家庭组", url: `/${prefix}/groups`, icon: <FolderOpenIcon />, metric: `${availableSlots} 空位`, permKey: "groups" },
+    ...(!hasPermission("groups") ? [{ id: "accounts", title: "母号管理", url: `/${prefix}/accounts`, icon: <UsersIcon />, metric: `${stats?.totals?.accounts ?? 0}`, permKey: "accounts" }] : []),
+    { id: "groups", title: "母号与家庭组", url: `/${prefix}/groups`, icon: <FolderOpenIcon />, metric: agUsableGroups == null ? undefined : `AG 可用 ${agUsableGroups}`, permKey: "groups" },
     { id: "orders", title: "订单", url: `/${prefix}/orders`, icon: <ShoppingCartIcon />, metric: `${stats?.totals?.orders ?? 0}`, permKey: "orders" },
-    { id: "tasks", title: "任务", url: `/${prefix}/tasks`, icon: <ListTodoIcon />, metric: `${manualReviewTasks} 待处理`, permKey: "tasks" },
+    { id: "tasks", title: "任务中心", url: `/${prefix}/tasks`, icon: <ListTodoIcon />, metric: `${manualReviewTasks} 待处理`, permKey: "tasks" },
     { id: "codes", title: "卡密", url: `/${prefix}/codes`, icon: <KeyIcon />, metric: `${unusedCodes} 未用`, permKey: "codes" },
     { id: "expire", title: "到期扫描", url: `/${prefix}/expire`, icon: <ClockIcon />, permKey: "expire" },
     { id: "lookup", title: "成员管理", url: `/${prefix}/lookup`, icon: <SearchIcon />, permKey: "lookup" },
     { id: "scheduler", title: "自动维护", url: `/${prefix}/scheduler`, icon: <CalendarSyncIcon />, permKey: "scheduler", roleGuard: () => isAdminOrOps },
     { id: "daily-stats", title: "数据汇总", url: `/${prefix}/daily-stats`, icon: <BarChart3Icon />, permKey: "daily_stats" },
     { id: "bulk-2fa", title: "批量修改 2FA", url: `/${prefix}/bulk-2fa`, icon: <ShieldIcon />, roleGuard: () => isAdminOrOps },
-    { id: "agent-service", title: "代理服务", url: `/${prefix}/agent-service`, icon: <BotIcon />, permKey: "agent_service", roleGuard: () => isAdminOrOps },
+    { id: "agent-service", title: "子号管理", url: `/${prefix}/agent-service`, icon: <BotIcon />, permKey: "agent_service", roleGuard: () => isAdminOrOps },
   ];
 
   const systemItems: NavItem[] = [
@@ -215,7 +216,7 @@ export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar
     ];
     return all.filter((d) => (d.items?.length ?? 0) > 0 || (d.groups?.length ?? 0) > 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pathname, user.role, JSON.stringify(userPerms), JSON.stringify(stats)]);
+  }, [pathname, user.role, JSON.stringify(userPerms), JSON.stringify(stats), agUsableGroups]);
 
   function domainLeaves(d: Domain): NavItem[] {
     return d.groups ? d.groups.flatMap((g) => g.items) : (d.items ?? []);
@@ -269,6 +270,9 @@ export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar
     router.push(url);
   }
 
+  const primaryIds = ["accounts", "groups", "agent-service", "tasks"];
+  const more = (selected?.items ?? []).filter(item => !primaryIds.includes(item.id));
+
   function ItemRow({ item }: { item: NavItem }) {
     const active = isActive(item.url);
     return (
@@ -276,12 +280,12 @@ export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar
         href={item.url}
         className={cn(
           "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-sidebar-foreground/80 transition-colors hover:bg-sidebar-accent",
-          active && "bg-sidebar-accent font-medium text-sidebar-foreground"
+          active && (selectedId === "family" ? "bg-teal-100/70 font-semibold text-teal-900 dark:bg-teal-900 dark:text-teal-100" : "bg-sidebar-accent font-medium text-sidebar-foreground")
         )}
       >
         <span className="[&_svg]:size-4 shrink-0 text-sidebar-foreground/60">{item.icon}</span>
         <span className="flex-1 truncate">{item.title}</span>
-        {item.metric != null && (
+        {item.metric != null && !(selectedId === "family" && /^0( |$)/.test(String(item.metric))) && (
           <Badge variant="secondary" className="ml-auto text-[10px] px-1.5 py-0">
             {item.metric}
           </Badge>
@@ -344,7 +348,13 @@ export function ConsoleSidebar({ ...props }: React.ComponentProps<typeof Sidebar
             {selected?.label}
           </div>
           <div className="flex-1 overflow-y-auto px-2 pb-2">
-            {selected?.groups
+            {selected?.id === "family" ? <>
+              {primaryIds.map(id => selected.items?.find(item => item.id === id)).map(item => item && <ItemRow key={item.id} item={item} />)}
+              {more.length > 0 && <details className="mt-4 border-t pt-3" open={more.some(item => isActive(item.url))}>
+                <summary className="cursor-pointer px-2 py-2 text-xs text-muted-foreground">更多工具</summary>
+                <div className="flex flex-col gap-1">{more.map(item => <ItemRow key={item.id} item={item} />)}</div>
+              </details>}
+            </> : selected?.groups
               ? selected.groups.map((g) => (
                   <div key={g.label}>
                     <div className="mt-1.5 mb-0.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-sidebar-foreground/45">

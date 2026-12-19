@@ -1,5 +1,5 @@
 import { Controller, Get, Injectable, Logger, Module, OnModuleInit } from "@nestjs/common";
-import { Interval } from "@nestjs/schedule";
+import { LeasingInterval, leasingBackgroundEnabled } from "../leasing-background";
 import { createHash } from "node:crypto";
 import { getApiPriceSnapshots, installApiPriceSnapshots, modelsDevRegistry, type ApiPriceRegistry } from "@gfa/shared";
 import { PrismaService } from "../prisma/prisma.service";
@@ -26,10 +26,11 @@ export class PricingService implements OnModuleInit {
       installApiPriceSnapshots(saved.snapshots);
       this.syncedAt = saved.syncedAt || 0;
     }
+    if (!leasingBackgroundEnabled) return;
     refresh = () => this.sync(true);
     await this.sync();
   }
-  @Interval(SIX_HOURS)
+  @LeasingInterval(SIX_HOURS)
   async scheduledSync() { await this.sync(); }
   async sync(force = false): Promise<void> {
     if (this.pending) return this.pending;

@@ -1,3 +1,4 @@
+import { LeasingCron } from "../../../shared/leasing-background";
 /**
  * billing-reconcile.service.ts — recover stranded paid orders.
  *
@@ -43,7 +44,7 @@
  *     natural cron cadence).
  */
 import { Injectable, Logger } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
+import { CronExpression } from "@nestjs/schedule";
 
 import { PrismaService } from "../../../shared/prisma/prisma.service";
 import { SubscriptionService } from "../../subscription/subscription.service";
@@ -63,7 +64,7 @@ export class BillingReconcileService {
     private readonly subscriptionService: SubscriptionService,
   ) {}
 
-  @Cron(CronExpression.EVERY_5_MINUTES)
+  @LeasingCron(CronExpression.EVERY_5_MINUTES)
   async reconcileStrandedOrders(): Promise<void> {
     if (this.running) {
       this.logger.debug("[billing-reconcile] skipping: previous run still in progress");

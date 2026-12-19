@@ -15,7 +15,7 @@ GFA/
 │   └── worker/          # GFA 自动化 Worker (Playwright)
 ├── packages/
 │   └── shared/          # 共享枚举、类型、常量
-├── prisma/              # 数据库 Schema + 迁移 (SQLite · Prisma Migrate)
+├── prisma/              # 数据库 Schema + 迁移 (PostgreSQL · Prisma Migrate)
 ├── scripts/             # 运维脚本、构建工具
 ├── docs/                # 部署文档、操作手册
 └── _deprecated/         # 弃用代码（保留归档）

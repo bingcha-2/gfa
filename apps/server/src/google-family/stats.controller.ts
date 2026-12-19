@@ -1,3 +1,5 @@
+import { rosterFields, rosterSummary } from "./family-group/roster";
+import { manualFamilyWhere } from "./family-group/invite-eligibility";
 import { Controller, Get, Query as QueryParam } from "@nestjs/common";
 import { Roles } from "../shared/auth/roles.decorator";
 import { PrismaService } from "../shared/prisma/prisma.service";
@@ -288,29 +290,24 @@ export class StatsController {
       recentOrders,
       reviewQueue,
       totalAccounts,
-      totalGroups,
+      groupRosters,
       totalOrders,
       expiredOrders
     ] = await Promise.all([
       // availableSlots Sum for active/healthy groups
       this.prisma.familyGroup.aggregate({
         _sum: { availableSlots: true },
-        where: {
-          status: "ACTIVE",
-          account: {
-            status: "HEALTHY",
-            subscriptionStatus: { not: "SUSPENDED" }
-          }
-        }
+        where: manualFamilyWhere,
       }).then(r => r._sum.availableSlots ?? 0),
       // pendingInviteCount sum
       this.prisma.familyGroup.aggregate({
-        _sum: { pendingInviteCount: true }
+        _sum: { pendingInviteCount: true },
+        where: { account: { archivedAt: null } },
       }).then(r => r._sum.pendingInviteCount ?? 0),
       // manual review tasks
       this.prisma.task.count({ where: { status: "MANUAL_REVIEW" } }),
       // disabled accounts
-      this.prisma.account.count({ where: { status: { not: "HEALTHY" } } }),
+      this.prisma.account.count({ where: { archivedAt: null, status: { not: "HEALTHY" } } }),
       // active orders (not in terminal states)
       this.prisma.order.count({
         where: { status: { notIn: ["INVITE_SENT", "COMPLETED", "FAILED"] } }
@@ -330,12 +327,19 @@ export class StatsController {
         include: { order: true, familyGroup: true }
       }),
       // totals for navigation menu
-      this.prisma.account.count(),
-      this.prisma.familyGroup.count(),
+      this.prisma.account.count({ where: { archivedAt: null } }),
+      this.prisma.familyGroup.findMany({
+        where: { account: { archivedAt: null } },
+        select: {
+          ...rosterFields,
+          account: { select: { ...rosterFields.account.select, subscriptionPlan: true, subscriptionStatus: true } },
+        },
+      }),
       this.prisma.order.count(),
       this.prisma.order.count({ where: { status: "EXPIRED" } })
     ]);
 
+    const emptyGroups = groupRosters.filter(g => rosterSummary(g).rosterState === "empty");
     return {
       availableSlots: availableSlotsSum,
       pendingInvites: pendingInvitesSum,
@@ -347,7 +351,12 @@ export class StatsController {
       reviewQueue,
       totals: {
         accounts: totalAccounts,
-        groups: totalGroups,
+        groups: groupRosters.length,
+        emptyGroups: emptyGroups.length,
+        emptyUltraGroups: emptyGroups.filter(({ account }) =>
+          ["ACTIVE", "UNKNOWN"].includes(account.subscriptionStatus ?? "UNKNOWN") &&
+          /\bultra\b/i.test(account.subscriptionPlan ?? "")
+        ).length,
         orders: totalOrders,
         expiredOrders
       }

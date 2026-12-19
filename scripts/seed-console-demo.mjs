@@ -2,20 +2,11 @@
 // Adds a few recognizable rows (emails @demo.console.local, orders DEMO-*) so the
 // new console screens have something to show. Re-runnable: wipes prior demo rows first.
 // Touches ONLY demo rows — never the real dev data. Run: node scripts/seed-console-demo.mjs
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const rootDir = resolve(__dirname, "..");
-const defaultDatabaseUrl = "file:./dev.db";
-if (!process.env.DATABASE_URL) process.env.DATABASE_URL = defaultDatabaseUrl;
-
-function resolveDatabaseUrl(rawUrl) {
-  if (!rawUrl.startsWith("file:")) return rawUrl;
-  const rawPath = rawUrl.slice("file:".length);
-  if (!rawPath || /^[A-Za-z]:/.test(rawPath) || rawPath.startsWith("/")) return rawUrl;
-  return `file:${resolve(rootDir, "prisma", rawPath).replace(/\\/g, "/")}`;
+if (!process.env.DATABASE_URL && process.loadEnvFile) {
+  try { process.loadEnvFile(".env"); } catch (e) { if (e.code !== "ENOENT") throw e; }
 }
+const defaultDatabaseUrl = "postgresql://gfa@127.0.0.1:5432/gfa_dev";
+if (!process.env.DATABASE_URL) process.env.DATABASE_URL = defaultDatabaseUrl;
 
 const DOMAIN = "@demo.console.local";
 // bcrypt hash for password "admin123" (same as the default admin seed) — so you can
@@ -29,7 +20,7 @@ const j = (o) => JSON.stringify(o);
 
 async function main() {
   const { PrismaClient } = await import("@prisma/client");
-  const prisma = new PrismaClient({ datasourceUrl: resolveDatabaseUrl(process.env.DATABASE_URL) });
+  const prisma = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
   try {
     // 1) wipe prior demo rows (orders -> subs -> customers), demo-tagged only.
     const demoCustomers = await prisma.customer.findMany({

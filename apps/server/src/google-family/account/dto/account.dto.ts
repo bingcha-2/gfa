@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsNotEmpty, IsArray, ArrayNotEmpty } from "class-validator";
+import { IsBoolean, IsString, IsOptional, IsNotEmpty, IsArray, ArrayNotEmpty } from "class-validator";
 
 export class CreateAccountDto {
   @IsString()
@@ -61,6 +61,22 @@ export class UpdateAccountDto {
 }
 
 export class BulkImportDto {
+  @IsOptional()
+  @IsBoolean()
+  setupFamily?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  overwriteExisting?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  unarchiveExisting?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  disableSmsUnlock?: boolean;
+
   @IsArray()
   @ArrayNotEmpty()
   @IsString({ each: true })

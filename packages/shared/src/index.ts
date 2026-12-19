@@ -57,14 +57,25 @@ export type RemoveMemberPayload = {
   familyGroupId: string;
   accountId: string;
   memberEmail: string;
+  /** Optional batch of member emails to remove in a single browser session on the same group */
+  memberEmails?: string[];
   ignoreCooldown?: boolean;
 };
 
 export type SyncFamilyGroupPayload = {
+  readOnly?: boolean;
   taskId?: string;
   familyGroupId: string;
   accountId: string;
   ignoreCooldown?: boolean;
+  /** Capture Mother Antigravity OAuth RT in the same browser window if missing */
+  captureMotherRt?: boolean;
+  /** Send invitation(s) to child email(s) in the same browser window right after group setup */
+  inviteEmails?: string[];
+  /** Child AgentAccount IDs corresponding to inviteEmails for automatic follow-up accept+RT */
+  pairChildIds?: string[];
+  /** Physical block on consuming SMS unlock codes (for testing / dry probing) */
+  disableSmsUnlock?: boolean;
 };
 
 export type HealthCheckAccountPayload = {
@@ -117,6 +128,18 @@ export type AutomationPayload = {
   keepBrowserOpenOnChallenge?: boolean;
   /** Optional caller label for task diagnostics. */
   source?: string;
+  /** Optional dispatch.aimgen.tech/sms-unlock CDK(s) for automatic 2nd-verification unlock. */
+  smsUnlockCode?: string;
+  /** Physical block on consuming SMS unlock codes (for testing / dry probing). */
+  disableSmsUnlock?: boolean;
+  /** Skip inline OAuth RT capture during accept-invite / family-join when explicitly requested. */
+  skipRtCapture?: boolean;
+  /** Target family metadata for direct active membership confirmation without extra mother sync. */
+  familyTarget?: {
+    accountId: string;
+    familyGroupId: string;
+    childId: string;
+  };
 };
 
 // Redis key prefixes used by worker infrastructure
@@ -192,3 +215,38 @@ export {
 } from "./subscription-usd-quota";
 
 export { modelsDevRegistry } from "./models-dev-pricing";
+
+// Raw statements here are static SQL with unquoted ? bind markers, never user input.
+export function bindSql(sql: string): string {
+  let n = 0;
+  return sql.replace(/\?/g, () => "$" + ++n);
+}
+
+export function safeTaskText(message: string) {
+  return message.replace(/(https?:\/\/)[^\s/@]+@/gi, "$1")
+    .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, "$1")
+    .replace(/((?:password|totp|refresh_token|access_token|authorization)\s*[:=]\s*)(?:Bearer\s+)?[^\s,]+/gi, "$1[hidden]");
+}
+
+export function removalKey(groupId: string, email: string) {
+  return JSON.stringify(["remove", groupId, email.trim().toLowerCase()]);
+}
+export {
+  familyProxyUrl,
+  familyBrowserProxy,
+  newFamilyProxySession,
+  familyProxySessionForAccount,
+  hasFamilyProxySessionTemplate,
+  familyProxySessionRedisKey,
+  FAMILY_PROXY_SESSION_TTL_SECONDS,
+} from "./family-proxy";
+export * from "./family-browser";
+export { rosterFields, rosterSummary, currentFamilyUse } from "./family-roster";
+export {
+  parseCredentialLines,
+  extractTotpSecret,
+  isRefreshTokenField,
+  isEmailField,
+  type ParsedCredentialLine,
+  type ParseCredentialLinesResult,
+} from "./credential-parser";

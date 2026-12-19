@@ -10,6 +10,7 @@ import { FamilyGroupService } from "./family-group.service";
     BullModule.registerQueue({ name: QUEUE_NAMES.sync }),
     BullModule.registerQueue({ name: QUEUE_NAMES.remove }),
     BullModule.registerQueue({ name: QUEUE_NAMES.invite }),
+    BullModule.registerQueue({ name: QUEUE_NAMES.automation }),
     BullModule.registerQueue({ name: QUEUE_NAMES.replace })
   ],
   controllers: [FamilyGroupController],

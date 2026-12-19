@@ -1,0 +1,137 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: gfa-local-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gfa
+      POSTGRES_DB: family
+    env_file:
+      - ${GFA_DATA_DIR:-${HOME}/.config/gfa-local}/postgres.env
+    volumes:
+      - gfa-pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gfa -d family"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: gfa-local:latest
+    working_dir: /app
+    command: ["pnpm", "prisma", "migrate", "deploy"]
+    env_file:
+      - ${GFA_DATA_DIR:-${HOME}/.config/gfa-local}/postgres.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    container_name: gfa-local-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - gfa-redis-data:/data
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile.local
+      args:
+        API_BASE_URL: http://server:3001/api
+    image: gfa-local:latest
+    container_name: gfa-local-server
+    restart: unless-stopped
+    working_dir: /app/apps/server
+    command: ["node", "dist/main.js"]
+    env_file:
+      - .env
+      - ${GFA_DATA_DIR:-${HOME}/.config/gfa-local}/postgres.env
+      - path: ${GFA_DATA_DIR:-${HOME}/.config/gfa-local}/family-proxy.env
+        required: false
+        format: raw
+    environment:
+      REDIS_URL: redis://redis:6379
+      REDIS_HOST: redis
+      ROSETTA_DATA_DIR: /data/rosetta
+      ADSPOWER_HOST: http://host.docker.internal:50325
+      ADSPOWER_POOL_IDS: ""
+      GFA_BROWSER_CONCURRENCY: "${GFA_BROWSER_CONCURRENCY:-5}"
+      LOCAL: "1"
+      SUPPORT_AGENT_ENABLED: "false"
+      LEASING_BACKGROUND_JOBS: "false"
+      FAMILY_AUTO_CHECKS: "true"
+    ports:
+      - "127.0.0.1:3001:3001"
+      - "127.0.0.1:1456:1456"
+    volumes:
+      - ${GFA_DATA_DIR:-${HOME}/.config/gfa-local}:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  worker:
+    image: gfa-local:latest
+    container_name: gfa-local-worker
+    stop_grace_period: 15m
+    restart: unless-stopped
+    working_dir: /app/apps/worker
+    command: ["node", "--import", "tsx", "src/index.ts"]
+    env_file:
+      - .env
+      - ${GFA_DATA_DIR:-${HOME}/.config/gfa-local}/postgres.env
+      - path: ${GFA_DATA_DIR:-${HOME}/.config/gfa-local}/family-proxy.env
+        required: false
+        format: raw
+    environment:
+      REDIS_URL: redis://redis:6379
+      REDIS_HOST: redis
+      ROSETTA_DATA_DIR: /data/rosetta
+      ADSPOWER_HOST: http://host.docker.internal:50325
+      ADSPOWER_POOL_IDS: ""
+      GFA_BROWSER_CONCURRENCY: "${GFA_BROWSER_CONCURRENCY:-5}"
+      ADSPOWER_TEMPORARY_PROFILES: "1"
+      ADSPOWER_PROFILE_LIMIT: ${ADSPOWER_PROFILE_LIMIT:-12}
+      ADSPOWER_HEADLESS: "${ADSPOWER_HEADLESS:-0}"
+      GFA_MANUAL_WINDOW: "${GFA_MANUAL_WINDOW:-1}"
+      GFA_MANUAL_WAIT_MINUTES: "${GFA_MANUAL_WAIT_MINUTES:-5}"
+    volumes:
+      - ${GFA_DATA_DIR:-${HOME}/.config/gfa-local}:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      server:
+        condition: service_started
+
+  web:
+    image: gfa-local:latest
+    container_name: gfa-local-web
+    restart: unless-stopped
+    working_dir: /app/apps/web
+    command: ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "3000"]
+    env_file:
+      - .env
+    environment:
+      API_BASE_URL: http://server:3001/api
+      NEXT_TELEMETRY_DISABLED: "1"
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - server
+
+volumes:
+  gfa-pg-data:
+  gfa-redis-data:

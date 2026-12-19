@@ -1,3 +1,4 @@
+import { bindSql } from "@gfa/shared";
 import { apiPriceRegistryAt } from "@gfa/shared";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
@@ -279,15 +280,15 @@ export class FairShareWindowRepository {
           // serializes normal writes, but shutdown/retry/older binaries must not
           // be able to roll a durable head (or its card summary) backwards.
           const accepted = await tx.$executeRawUnsafe(
-            `INSERT INTO FairShareWindowHead
-              (provider, accountId, bucket, scope, stateJson, revision, algorithm, updatedAt)
+            bindSql(`INSERT INTO "FairShareWindowHead"
+              (provider, "accountId", bucket, scope, "stateJson", revision, algorithm, "updatedAt")
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(provider, accountId, bucket, scope) DO UPDATE SET
-               stateJson = excluded.stateJson,
+             ON CONFLICT(provider, "accountId", bucket, scope) DO UPDATE SET
+               "stateJson" = excluded."stateJson",
                revision = excluded.revision,
                algorithm = excluded.algorithm,
-               updatedAt = excluded.updatedAt
-             WHERE excluded.revision >= FairShareWindowHead.revision`,
+               "updatedAt" = excluded."updatedAt"
+             WHERE excluded.revision >= "FairShareWindowHead".revision`),
             this.provider, accountId, bucket, scope, JSON.stringify(state),
             BigInt(state.revision), ALGORITHM, new Date(),
           );
@@ -393,15 +394,15 @@ export class FairShareWindowRepository {
     for (const scope of ["primary", "weekly"] as const) {
       const state = compactWindowForCheckpoint(entry.windows[scope]);
       const accepted = await tx.$executeRawUnsafe(
-        `INSERT INTO FairShareWindowHead
-          (provider, accountId, bucket, scope, stateJson, revision, algorithm, updatedAt)
+        bindSql(`INSERT INTO "FairShareWindowHead"
+          (provider, "accountId", bucket, scope, "stateJson", revision, algorithm, "updatedAt")
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(provider, accountId, bucket, scope) DO UPDATE SET
-           stateJson = excluded.stateJson,
+         ON CONFLICT(provider, "accountId", bucket, scope) DO UPDATE SET
+           "stateJson" = excluded."stateJson",
            revision = excluded.revision,
            algorithm = excluded.algorithm,
-           updatedAt = excluded.updatedAt
-         WHERE excluded.revision >= FairShareWindowHead.revision`,
+           "updatedAt" = excluded."updatedAt"
+         WHERE excluded.revision >= "FairShareWindowHead".revision`),
         this.provider, entry.accountId, entry.bucket, scope, JSON.stringify(state),
         BigInt(state.revision), ALGORITHM, new Date(),
       );
@@ -429,9 +430,9 @@ export class FairShareWindowRepository {
         // Same idempotent write as below in one statement; the model upsert
         // costs an extra SELECT round trip inside the request-blocking transaction.
         await tx.$executeRawUnsafe(
-          `INSERT OR IGNORE INTO QuotaReportReceipt
-            (provider, reportId, accountId, bucket, revision, createdAt)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          bindSql(`INSERT INTO "QuotaReportReceipt"
+            (provider, "reportId", "accountId", bucket, revision, "createdAt")
+           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`),
           this.provider, reportId, accountId, bucket, revision, entry.createdAt || new Date(),
         );
         continue;
@@ -440,9 +441,9 @@ export class FairShareWindowRepository {
       // live in this same SQLite transaction: either quota + billing exist,
       // or neither does. Retrying a committed report increments nothing.
       const inserted = await tx.$executeRawUnsafe(
-        `INSERT OR IGNORE INTO QuotaReportReceipt
-          (provider, reportId, accountId, bucket, revision, createdAt, pricingVersion, apiValueUsd)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        bindSql(`INSERT INTO "QuotaReportReceipt"
+          (provider, "reportId", "accountId", bucket, revision, "createdAt", "pricingVersion", "apiValueUsd")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`),
         this.provider, reportId, accountId, bucket, revision, entry.createdAt || accounting.at,
         accounting.apiPriced ? apiPriceRegistryAt(accounting.at.getTime()).version : "unpriced",
         Number(accounting.apiValueUsd || 0),
@@ -494,10 +495,10 @@ export class FairShareWindowRepository {
   async pruneReceipts(olderThan: Date, batchSize = 500): Promise<number> {
     const limit = Math.max(1, Math.min(5_000, Math.trunc(batchSize)));
     return this.prisma.$executeRawUnsafe(
-      `DELETE FROM QuotaReportReceipt WHERE rowid IN (
-        SELECT rowid FROM QuotaReportReceipt
-        WHERE provider = ? AND createdAt < ? ORDER BY createdAt LIMIT ?
-      )`,
+      bindSql(`DELETE FROM "QuotaReportReceipt" WHERE (provider, "reportId") IN (
+        SELECT provider, "reportId" FROM "QuotaReportReceipt"
+        WHERE provider = ? AND "createdAt" < ? ORDER BY "createdAt" LIMIT ?
+      )`),
       this.provider,
       olderThan,
       limit,
@@ -541,9 +542,9 @@ export class FairShareWindowRepository {
     // clients were generated while this column was still Int and cannot decode
     // values above 2^31 through the model API during the one-time cutover.
     const legacyRows = await this.prisma.$queryRawUnsafe<Array<LegacyRow & { accountId: bigint | number }>>(
-      `SELECT accountId, bucket, cardId, CAST(windowStart AS TEXT) AS windowStart, attributedShare, lastFraction,
-              share, lockedDenominator, isActive, isExclusive, updatedAt
-       FROM FairShareWindow WHERE provider = ?`,
+      bindSql(`SELECT "accountId", bucket, "cardId", CAST("windowStart" AS TEXT) AS "windowStart", "attributedShare", "lastFraction",
+              share, "lockedDenominator", "isActive", "isExclusive", "updatedAt"
+       FROM "FairShareWindow" WHERE provider = ?`),
       this.provider,
     );
     const legacy = new Map<string, { accountId: number; bucket: string; rows: LegacyRow[] }>();

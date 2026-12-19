@@ -1,18 +1,24 @@
+import { MotherProfileError } from "./mother-profiles";
+import { familySlots, familySlotPrefix } from "@gfa/shared";
+import { consumeRotateOnAcquire, setCurrentProxySession } from "./egress";
+import { resolveWorkerAccountProxySession } from "./proxy-session";
+import {ProfileCapacityError} from "./profile-journal";
 /**
  * BrowserPool — distributed Redis-backed pool of AdsPower browser profiles.
  *
  * Each task acquires a free profile from the pool, uses it, then releases it.
- * Profile IDs are configured via ADSPOWER_POOL_IDS env var (comma-separated).
+ * Temporary browsers use logical slots. Only legacy fixed mode uses profile IDs.
  *
- * Lock key: gfa:pool:profile:{id}  → value: workerId, TTL: LOCK_TTL_MS
+ * Lock key: gfa:pool:profile:{id}  → value: workerId:attemptId, TTL: LOCK_TTL_MS
  *
  * If all profiles are busy, acquire() polls until one becomes free or times out.
  */
 
+import { randomUUID } from "node:crypto";
 import type { Redis } from "ioredis";
 import type { AdsPowerClient } from "./adspower-client";
 
-const POOL_KEY_PREFIX = "gfa:pool:profile:";
+const POOL_KEY_PREFIX = familySlotPrefix;
 const ACCOUNT_LOCK_PREFIX = "gfa:account-lock:";
 const LOCK_TTL_MS = Number(process.env.BROWSER_LOCK_TTL_MS ?? 5 * 60 * 1000);
 const POLL_INTERVAL_MS = 3_000;
@@ -21,12 +27,18 @@ const MAX_HEARTBEAT_MS = Number(process.env.BROWSER_LOCK_MAX_HEARTBEAT_MS ?? 15 
 
 
 export class BrowserPool {
+  private readonly attemptId = randomUUID();
+
+  private owner(workerId: string): string {
+    return `${workerId}:${this.attemptId}`;
+  }
+
   private profileIds: string[];
   private redis: Redis;
 
   constructor(redis: Redis) {
     const envIds = process.env.ADSPOWER_POOL_IDS ?? "";
-    this.profileIds = envIds
+    this.profileIds = process.env.ADSPOWER_TEMPORARY_PROFILES === "1" ? familySlots(process.env) : envIds
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
@@ -39,9 +51,6 @@ export class BrowserPool {
     }
 
     this.redis = redis;
-    console.log(
-      `[BrowserPool] Initialized with ${this.profileIds.length} profiles: ${this.profileIds.join(", ")}`
-    );
   }
 
   /** Number of profiles in the pool */
@@ -61,7 +70,7 @@ export class BrowserPool {
       for (const profileId of this.profileIds) {
         const key = `${POOL_KEY_PREFIX}${profileId}`;
         // SET NX PX: only set if key doesn't exist
-        const result = await this.redis.set(key, workerId, "PX", LOCK_TTL_MS, "NX");
+        const result = await this.redis.set(key, this.owner(workerId), "PX", LOCK_TTL_MS, "NX");
 
         if (result === "OK") {
           console.log(
@@ -97,7 +106,7 @@ export class BrowserPool {
     throw new Error(
       `[BrowserPool] No free profile available after ${timeoutMs}ms ` +
         `(pool size: ${this.profileIds.length}). ` +
-        `Consider adding more profiles to ADSPOWER_POOL_IDS.`
+        `Check the configured browser concurrency and available capacity.`
     );
   }
 
@@ -159,7 +168,7 @@ export class BrowserPool {
       for (const profileId of this.profileIds) {
         if (excluded.has(profileId)) continue; // skip known-bad profiles
         const key = `${POOL_KEY_PREFIX}${profileId}`;
-        const result = await this.redis.set(key, workerId, "PX", LOCK_TTL_MS, "NX");
+        const result = await this.redis.set(key, this.owner(workerId), "PX", LOCK_TTL_MS, "NX");
 
         if (result === "OK") {
           console.log(
@@ -205,7 +214,7 @@ export class BrowserPool {
     while (Date.now() < deadline) {
       // Step 1: Acquire account-level lock
       const accountLock = await this.redis.set(
-        accountKey, workerId, "PX", LOCK_TTL_MS, "NX"
+        accountKey, this.owner(workerId), "PX", LOCK_TTL_MS, "NX"
       );
 
       if (accountLock !== "OK") {
@@ -231,7 +240,7 @@ export class BrowserPool {
         const lastAcc = await this.redis.get(`${POOL_KEY_PREFIX}${pid}:lastAccount`);
         if (lastAcc === accountId) {
           const result = await this.redis.set(
-            `${POOL_KEY_PREFIX}${pid}`, workerId, "PX", LOCK_TTL_MS, "NX"
+            `${POOL_KEY_PREFIX}${pid}`, this.owner(workerId), "PX", LOCK_TTL_MS, "NX"
           );
           if (result === "OK") {
             profileId = pid;
@@ -246,7 +255,7 @@ export class BrowserPool {
         for (const pid of this.profileIds) {
           if (excludedProfiles?.has(pid)) continue;
           const result = await this.redis.set(
-            `${POOL_KEY_PREFIX}${pid}`, workerId, "PX", LOCK_TTL_MS, "NX"
+            `${POOL_KEY_PREFIX}${pid}`, this.owner(workerId), "PX", LOCK_TTL_MS, "NX"
           );
           if (result === "OK") {
             profileId = pid;
@@ -257,7 +266,7 @@ export class BrowserPool {
 
       // 2c: No free profile — release account lock and wait
       if (!profileId) {
-        await this.redis.del(accountKey);
+        await this.releaseAccount(accountId, workerId);
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
 
@@ -291,7 +300,7 @@ export class BrowserPool {
     throw new Error(
       `[BrowserPool] No profile+account available for account ${accountId} ` +
       `after ${timeoutMs}ms (pool size: ${this.profileIds.length}). ` +
-      `Consider adding more profiles to ADSPOWER_POOL_IDS.`
+      `Check the configured browser concurrency and available capacity.`
     );
   }
 
@@ -301,26 +310,46 @@ export class BrowserPool {
    * is tried — prevents a single broken profile from blocking all tasks.
    *
    * Callers get back the same shape as acquireForAccount plus the debugUrl.
-   * The account lock is kept throughout; only the profile lock rotates on failure.
+   * Release both locks before retrying with a different profile.
    */
   async acquireAndOpen(
     workerId: string,
     accountId: string,
     adspower: AdsPowerClient,
-    opts?: { maxProfileRetries?: number; timeoutMs?: number }
-  ): Promise<{ profileId: string; debugUrl: string }> {
+    opts?: { maxProfileRetries?: number; timeoutMs?: number; motherEmail?: string; proxyEmail?: string }
+  ): Promise<{ profileId: string; debugUrl: string; retained?: boolean }> {
     const maxRetries = opts?.maxProfileRetries ?? this.profileIds.length;
     const timeoutMs = opts?.timeoutMs ?? 180_000;
     const failedProfiles = new Set<string>();
     const canForceClose = this.createForceCloseGuard(workerId);
 
-    for (let attempt = 0; attempt < maxRetries; attempt++) {
-      const { profileId } = await this.acquireForAccount(workerId, accountId, timeoutMs, failedProfiles);
+    const deadline=Date.now()+timeoutMs;
+    for (let attempt=0;attempt<maxRetries;attempt++){
+      const { profileId } = await this.acquireForAccount(workerId, accountId, Math.max(0,deadline-Date.now()), failedProfiles);
 
       try {
-        const { debugUrl } = await adspower.openProfile(profileId, canForceClose);
-        return { profileId, debugUrl };
+        const mother = opts?.motherEmail ? {id: accountId, email: opts.motherEmail} : undefined;
+        const sessionEmail = opts?.proxyEmail ?? opts?.motherEmail;
+        const rotate = consumeRotateOnAcquire();
+        const proxySession = await resolveWorkerAccountProxySession(this.redis, sessionEmail, { rotate });
+        if (proxySession || sessionEmail) setCurrentProxySession(proxySession, sessionEmail);
+        const { debugUrl, retained } = await adspower.openProfile(profileId, canForceClose, this.owner(workerId), mother, proxySession);
+        return { profileId, debugUrl, retained };
       } catch (err) {
+        if (err instanceof MotherProfileError) {
+          await this.release(profileId, workerId);
+          await this.releaseAccount(accountId, workerId);
+          throw err;
+        }
+        if(err instanceof ProfileCapacityError){
+          await this.release(profileId,workerId);
+          await this.releaseAccount(accountId,workerId);
+          if(Date.now()+POLL_INTERVAL_MS>=deadline)throw err;
+          failedProfiles.clear();
+          attempt--;
+          await sleep(POLL_INTERVAL_MS);
+          continue;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         console.warn(
           `[BrowserPool] openProfile(${profileId}) failed: ${msg}. ` +
@@ -328,11 +357,8 @@ export class BrowserPool {
         );
         failedProfiles.add(profileId);
         // Release the broken profile lock so it doesn't block the pool
-        await adspower.closeProfile(profileId).catch(() => {});
+        // openProfile cleans up its own partial open. A busy slot belongs to someone else.
         await this.release(profileId, workerId).catch(() => {});
-        // Account lock stays held — we'll acquire a different profile next iteration.
-        // But acquireForAccount also acquires the account lock, so release it first
-        // to avoid self-deadlock on re-entry.
         await this.releaseAccount(accountId, workerId).catch(() => {});
       }
     }
@@ -352,20 +378,24 @@ export class BrowserPool {
     accountId: string,
     profileId: string,
     adspower: AdsPowerClient,
-    timeoutMs = 180_000
-  ): Promise<{ profileId: string; debugUrl: string }> {
+    timeoutMs = 180_000,
+    proxyEmail?: string
+  ): Promise<{ profileId: string; debugUrl: string; retained?: boolean }> {
     const deadline = Date.now() + timeoutMs;
     const accountKey = `${ACCOUNT_LOCK_PREFIX}${accountId}`;
+    if (process.env.ADSPOWER_TEMPORARY_PROFILES === "1") {
+      return this.acquireAndOpen(workerId, accountId, adspower, { timeoutMs, proxyEmail });
+    }
     const profileKey = `${POOL_KEY_PREFIX}${profileId}`;
 
     while (Date.now() < deadline) {
-      const accountLock = await this.redis.set(accountKey, workerId, "PX", LOCK_TTL_MS, "NX");
+      const accountLock = await this.redis.set(accountKey, this.owner(workerId), "PX", LOCK_TTL_MS, "NX");
       if (accountLock !== "OK") {
         await sleep(Math.min(POLL_INTERVAL_MS, deadline - Date.now()));
         continue;
       }
 
-      const profileLock = await this.redis.set(profileKey, workerId, "PX", LOCK_TTL_MS, "NX");
+      const profileLock = await this.redis.set(profileKey, this.owner(workerId), "PX", LOCK_TTL_MS, "NX");
       if (profileLock !== "OK") {
         await this.releaseAccount(accountId, workerId).catch(() => {});
         await sleep(Math.min(POLL_INTERVAL_MS, deadline - Date.now()));
@@ -373,10 +403,13 @@ export class BrowserPool {
       }
 
       try {
+        const rotate = consumeRotateOnAcquire();
+        const proxySession = await resolveWorkerAccountProxySession(this.redis, proxyEmail, { rotate });
+        if (proxySession || proxyEmail) setCurrentProxySession(proxySession, proxyEmail);
         const { debugUrl } = await adspower.openProfile(profileId, async (candidateId) => {
           const holder = await this.redis.get(`${POOL_KEY_PREFIX}${candidateId}`);
-          return !holder || holder === workerId;
-        });
+          return !holder || holder === this.owner(workerId);
+        }, this.owner(workerId), undefined, proxySession);
         console.log(
           `[BrowserPool] Specific profile ${profileId} acquired for account ${accountId} by worker ${workerId}`
         );
@@ -384,6 +417,7 @@ export class BrowserPool {
       } catch (err) {
         await this.release(profileId, workerId).catch(() => {});
         await this.releaseAccount(accountId, workerId).catch(() => {});
+        if(err instanceof ProfileCapacityError && Date.now()+POLL_INTERVAL_MS<deadline){await sleep(POLL_INTERVAL_MS);continue;}
         throw err;
       }
     }
@@ -406,44 +440,17 @@ export class BrowserPool {
         return 0
       end
     `;
-    const released = await this.redis.eval(luaScript, 1, key, workerId);
+    const released = await this.redis.eval(luaScript, 1, key, this.owner(workerId));
     if (released === 1) {
       console.log(`[BrowserPool] Account lock ${accountId} released by worker ${workerId}`);
     }
   }
 
-  /**
-   * Force-release ALL account locks held by this workerId.
-   * Called on stalled job detection or startup cleanup.
-   * Uses SCAN to find all account lock keys (no fixed list like profiles).
-   */
-  async releaseAllAccountsByWorker(workerId: string): Promise<void> {
-    const luaScript = `
-      if redis.call("get", KEYS[1]) == ARGV[1] then
-        return redis.call("del", KEYS[1])
-      else
-        return 0
-      end
-    `;
-
-    let cursor = "0";
-    let released = 0;
-    do {
-      const [nextCursor, keys] = await this.redis.scan(
-        cursor, "MATCH", `${ACCOUNT_LOCK_PREFIX}*`, "COUNT", 100
-      );
-      cursor = nextCursor;
-      for (const key of keys) {
-        const result = await this.redis.eval(luaScript, 1, key, workerId);
-        if (result === 1) released++;
-      }
-    } while (cursor !== "0");
-
-    if (released > 0) {
-      console.log(`[BrowserPool] Force-released ${released} account lock(s) held by ${workerId}`);
-    }
+  // Fence the close as well as the release. Never close a reassigned profile.
+  async closeOwned(profileId:string,workerId:string,api:AdsPowerClient){
+    const renewed=await this.redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('pexpire',KEYS[1],ARGV[2]) else return 0 end",1,POOL_KEY_PREFIX+profileId,this.owner(workerId),LOCK_TTL_MS);
+    if(renewed)await api.closeProfile(profileId);
   }
-
 
   async release(profileId: string, workerId: string): Promise<void> {
     const key = `${POOL_KEY_PREFIX}${profileId}`;
@@ -457,7 +464,7 @@ export class BrowserPool {
       end
     `;
 
-    const released = await this.redis.eval(luaScript, 1, key, workerId);
+    const released = await this.redis.eval(luaScript, 1, key, this.owner(workerId));
 
     if (released === 1) {
       console.log(
@@ -469,31 +476,6 @@ export class BrowserPool {
         `[BrowserPool] Profile ${profileId} release by worker ${workerId} was a no-op ` +
           `(lock may have expired or been taken by another worker)`
       );
-    }
-  }
-
-  /**
-   * Force-release ALL profiles held by this workerId.
-   * Called on stalled job detection or startup cleanup to prevent 20-min lock leak.
-   */
-  async releaseAllByWorker(workerId: string): Promise<void> {
-    const luaScript = `
-      if redis.call("get", KEYS[1]) == ARGV[1] then
-        return redis.call("del", KEYS[1])
-      else
-        return 0
-      end
-    `;
-
-    let released = 0;
-    for (const profileId of this.profileIds) {
-      const key = `${POOL_KEY_PREFIX}${profileId}`;
-      const result = await this.redis.eval(luaScript, 1, key, workerId);
-      if (result === 1) released++;
-    }
-
-    if (released > 0) {
-      console.log(`[BrowserPool] Force-released ${released} profile lock(s) held by ${workerId}`);
     }
   }
 
@@ -605,11 +587,11 @@ export class BrowserPool {
       try {
         await this.redis.eval(
           luaExtend, 1,
-          `${POOL_KEY_PREFIX}${profileId}`, workerId, String(LOCK_TTL_MS)
+          `${POOL_KEY_PREFIX}${profileId}`, this.owner(workerId), String(LOCK_TTL_MS)
         );
         await this.redis.eval(
           luaExtend, 1,
-          `${ACCOUNT_LOCK_PREFIX}${accountId}`, workerId, String(LOCK_TTL_MS)
+          `${ACCOUNT_LOCK_PREFIX}${accountId}`, this.owner(workerId), String(LOCK_TTL_MS)
         );
       } catch (err) {
         // Non-fatal: if Redis is temporarily unreachable the lock may expire,
@@ -631,10 +613,10 @@ export class BrowserPool {
    *
    * Force-close is allowed when:
    *   - No Redis lock exists for the profile (stale / abandoned browser)
-   *   - The lock is held by the same workerId (our own leftover)
+   *   - The lock is held by the same attempt (our own leftover)
    *
    * Force-close is BLOCKED when:
-   *   - The lock is held by a different workerId
+   *   - The lock is held by a different attempt
    */
   createForceCloseGuard(
     workerId: string
@@ -644,8 +626,8 @@ export class BrowserPool {
       const holder = await this.redis.get(key);
       // Allow force-close if:
       // - No lock exists (truly stale/abandoned browser)
-      // - The lock is held by the same workerId (our own current task/worker)
-      return !holder || holder === workerId;
+      // - The lock is held by the same attempt (our own current task/worker)
+      return !holder || holder === this.owner(workerId);
     };
   }
 
@@ -653,6 +635,9 @@ export class BrowserPool {
    * Check how many profiles are currently free.
    * Useful for health checks / status endpoints.
    */
+  async slots(){
+    return Promise.all(this.profileIds.map(async(id,i)=>({slot:i+1,ttl:await this.redis.pttl(POOL_KEY_PREFIX+id)})));
+  }
   async freeCount(): Promise<number> {
     let free = 0;
     for (const profileId of this.profileIds) {

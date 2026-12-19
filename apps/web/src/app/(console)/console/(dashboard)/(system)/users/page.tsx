@@ -35,7 +35,7 @@ const ALL_PERMISSIONS = [
   { key: "orders", label: "订单" }, { key: "tasks", label: "任务" },
   { key: "codes", label: "卡密" }, { key: "expire", label: "到期扫描" },
   { key: "scheduler", label: "自动维护" }, { key: "lookup", label: "成员管理" },
-  { key: "agent_service", label: "代理服务" },
+  { key: "agent_service", label: "子号池" },
   // 用户管理（客户业务）域
   { key: "customers", label: "客户账户" }, { key: "plans", label: "套餐配置" },
   { key: "billing_orders", label: "客户订单" }, { key: "subscriptions", label: "订阅" },
